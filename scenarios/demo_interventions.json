@@ -1,0 +1,8 @@
+{
+  "price_paths": [
+    {"symbol": "ETHUSDT", "day": 20250, "levels": [1.0, 1.15, 1.35, 1.6, 1.5, 1.45, 1.2, 1.1]},
+    {"symbol": "SOLUSDT", "day": 20250, "levels": [1.0, 0.85, 0.7, 0.55, 0.5, 0.5, 0.55]}
+  ],
+  "synthetic_news": true,
+  "alias": true
+}
