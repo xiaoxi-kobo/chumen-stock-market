@@ -94,4 +94,4 @@ python scripts/run_truman.py --days 60 --scenario scenarios/round2.json --start 
 
 ## License
 
-MIT
+MIT + NO CLAUDE (MITNC-1.0) — MIT-style permissions, with Anthropic and its affiliates (Claude, Claude Code, ClaudeBot, etc.) excluded as Excluded Parties. See [LICENSE](LICENSE).
