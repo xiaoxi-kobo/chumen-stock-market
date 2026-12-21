@@ -62,7 +62,16 @@ def main():
     out = asyncio.run(run_world(closes, start + a.days_start, a.days, scenario=scen, world=world,
                                 planner=planner, timeout=420, log_dir=ld, budget=a.budget, worker=worker))
     (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False))
-    print(json.dumps(dict(ld=str(ld), **out['summary']), ensure_ascii=False))
+    try:  # two ablations: fixed picks -> weight ability; equal weights -> selection ability (ledger-only)
+        import ablation_report
+        rep = ablation_report.build_report(ld)
+        (ld / 'ablation.json').write_text(json.dumps(rep, ensure_ascii=False, indent=1))
+        out['ablation'] = dict(weight_diff=rep['weight_ability']['diff'],
+                               selection_diff=rep['selection_ability']['diff'])
+    except Exception as e:
+        print('ablation skipped:', e)
+    print(json.dumps(dict(ld=str(ld), **out['summary'], **({'ablation': out['ablation']} if 'ablation' in out else {})),
+                     ensure_ascii=False))
 
 
 if __name__ == '__main__':
