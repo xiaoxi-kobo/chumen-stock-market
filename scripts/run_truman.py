@@ -68,14 +68,14 @@ def main():
         (ld / 'ablation.json').write_text(json.dumps(rep, ensure_ascii=False, indent=1))
         out['ablation'] = dict(weight_diff=rep['weight_ability']['diff'],
                                selection_diff=rep['selection_ability']['diff'])
+    except Exception as e:
+        print('ablation skipped:', e)
     try:  # per-symbol audit: prev weight -> target -> cited facts -> rejudge_if
         import decision_audit
         rows = decision_audit.audit(ld)
         (ld / 'decision_audit.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in rows))
     except Exception as e:
         print('audit skipped:', e)
-    except Exception as e:
-        print('ablation skipped:', e)
     print(json.dumps(dict(ld=str(ld), **out['summary'], **({'ablation': out['ablation']} if 'ablation' in out else {})),
                      ensure_ascii=False))
 
