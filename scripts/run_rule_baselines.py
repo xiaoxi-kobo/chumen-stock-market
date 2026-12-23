@@ -55,14 +55,14 @@ def main():
     ap.add_argument('--ai-decisions', default=None, help='可选：AI 决策 decisions.jsonl，用于敞口匹配基线')
     a = ap.parse_args()
 
-    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text())['universe'])
+    uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes = load_closes(uni)
-    scen = json.loads((ROOT / a.scenario).read_text())
+    scen = json.loads((ROOT / a.scenario).read_text(encoding='utf-8'))
     world, meta, closes, uni = build_world(closes, uni, scen, seed=11)
 
     expo = {}
     if a.ai_decisions and Path(a.ai_decisions).exists():
-        for line in open(a.ai_decisions):
+        for line in open(a.ai_decisions, encoding='utf-8'):
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -80,7 +80,8 @@ def main():
                                     planner=planner, timeout=60, log_dir=ld, worker=None))
         results[name] = out['summary']
         print(name, json.dumps(out['summary'], ensure_ascii=False))
-    (ROOT / 'runs' / 'rule_baselines.json').write_text(json.dumps(results, indent=1, ensure_ascii=False))
+    (ROOT / 'runs' / 'rule_baselines.json').parent.mkdir(parents=True, exist_ok=True)
+    (ROOT / 'runs' / 'rule_baselines.json').write_text(json.dumps(results, indent=1, ensure_ascii=False), encoding='utf-8')
 
 
 if __name__ == '__main__':
