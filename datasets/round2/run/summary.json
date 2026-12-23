@@ -1,0 +1,10 @@
+{
+ "start_day": 20376,
+ "days": 60,
+ "init_cash": 1000.0,
+ "final_equity": 1002.86,
+ "total_pct": 0.29,
+ "sharpe": 0.3,
+ "fills": 57,
+ "decisions": 60
+}

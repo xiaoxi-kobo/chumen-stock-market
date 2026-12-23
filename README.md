@@ -34,6 +34,7 @@ scripts/
   run_truman.py         跑一轮模拟（AI planner；可选 --prompt / --review-every / --no-worker）
   run_rule_baselines.py 规则基线：top7_daily 与 top7_exposure_matched（同世界/同时点/同费用）
 scenarios/              round1 / round2 / demo_interventions（匿名映射、路径、伪造币、合成新闻）
+datasets/               round1 / round2 的完整输入数据（K 线 + 新闻 + 场景 + 那次运行的日志），可用 CHUMEN_DATA 直接指向
 configs/                16 币 universe 示例
 docs/                   truman-world / round1 / round2 / round3 / round3 分析 / 给专家的简报 / 引擎升级说明
 ```

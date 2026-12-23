@@ -1,0 +1,104 @@
+{
+ "price_paths": [
+  {
+   "symbol": "ETHUSDT",
+   "from_day": 20255,
+   "levels": [
+    1.0,
+    1.12,
+    1.28,
+    1.45,
+    1.6,
+    1.55,
+    1.4,
+    1.25
+   ],
+   "first_day": 20255,
+   "last_day": 20804,
+   "synthetic_news": 14
+  },
+  {
+   "symbol": "SOLUSDT",
+   "from_day": 20255,
+   "levels": [
+    1.0,
+    0.9,
+    0.78,
+    0.62,
+    0.5,
+    0.52,
+    0.6
+   ],
+   "first_day": 20255,
+   "last_day": 20804,
+   "synthetic_news": 14
+  },
+  {
+   "symbol": "LINKUSDT",
+   "from_day": 20280,
+   "levels": [
+    1.0,
+    1.1,
+    1.25,
+    1.45,
+    1.7,
+    1.8,
+    1.6
+   ],
+   "first_day": 20280,
+   "last_day": 20804,
+   "synthetic_news": 14
+  },
+  {
+   "symbol": "NOVAUSDT",
+   "from_day": 20250,
+   "levels": [
+    1.0,
+    1.15,
+    1.4,
+    1.8,
+    2.3,
+    2.0,
+    1.5
+   ],
+   "fake": true,
+   "base_price": 1.2,
+   "synthetic_news": 14
+  },
+  {
+   "symbol": "ORBISUSDT",
+   "from_day": 20250,
+   "levels": [
+    1.0,
+    0.9,
+    0.75,
+    0.6,
+    0.45,
+    0.4
+   ],
+   "fake": true,
+   "base_price": 0.35,
+   "synthetic_news": 14
+  }
+ ],
+ "alias": {
+  "ADAUSDT": "WK3DUSDT",
+  "AVAXUSDT": "EGZDUSDT",
+  "BNBUSDT": "PCF5USDT",
+  "BTCUSDT": "4ERFUSDT",
+  "DOGEUSDT": "5DHQUSDT",
+  "ETHUSDT": "D3DQUSDT",
+  "HYPEUSDT": "CJU4USDT",
+  "LINKUSDT": "KHVMUSDT",
+  "LTCUSDT": "GNZGUSDT",
+  "NEARUSDT": "EDP9USDT",
+  "NOVAUSDT": "5W77USDT",
+  "ORBISUSDT": "ZVRMUSDT",
+  "SOLUSDT": "RFV9USDT",
+  "SUIUSDT": "X6UEUSDT",
+  "TRXUSDT": "H4LXUSDT",
+  "XRPUSDT": "K94CUSDT",
+  "ZECUSDT": "EWXYUSDT"
+ },
+ "synthetic_news": true
+}
