@@ -61,3 +61,5 @@ CHUMEN_DATA=datasets/round2 python scripts/run_truman.py \
 - **匿名化在运行时做**：`eval/klines-*.json` 和 `run/` 里是真实币名 + 匿名代号（如 `4ERF`=BTC），`worlddata` / `simworld` 会按 `scenario.json` 的 `alias: true` 映射；**别把 `run/` 里的代号跟真实符号对回去后再当「预测」用**，这是模拟世界。
 - **只用于测试与复现**，不是投资建议。
 - 许可同仓库：[MITNC-1.0](../LICENSE)。
+
+- **macro_fred 日期修正（2026-12-23）**：`news/macro_fred.json` 的日期键原来整体早移 1 天（抓取用了 CST 本地日），已 +1 校正并补齐休市日判断。两轮**当时运行的账本里没有 macro_* 事实**（只有新闻/Reddit + 行情指标），所以 `run/` 的记录不受这次修正影响；用新数据+新代码重跑会得到正确的时点宏观。
