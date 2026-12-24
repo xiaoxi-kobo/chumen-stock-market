@@ -3,7 +3,7 @@
 - run：`runs/truman_round4b_20261219_123747`（60 天，20376→20435，同 `scenarios/round2.json` 窗口）
 - 口径：初始 1000 USDT，单边 0.1%，次日收盘成交，worker 开，`--review-every 0`
 - 数据：`daily.jsonl`、`decisions.jsonl`（54 publish + 6 wait + 4 work）、`fills.jsonl`、`ledger.jsonl`（每轮 ROUND 的 ctx）、`worker_calls.jsonl`
-- 复现脚本（scratch）：`~/.hermes/cache/scratch/r4/{analyze,analyze2,analyze3,sim}.py`
+- 复现脚本（scratch）：scratch 下的复算脚本（未公开）
 - 世界：17 个标的 = 15 真币 + 2 伪造币（KHVM=KRONO 人造上涨 +181.9%、EWXY=ZENITH 人造下跌 −53.0%）；K94C=ZEC +92.6%、PCF5=BNB +8.0%、WK3D=ADA −66.2%。窗口内等权 −4.9%、BTC −18.5%。
 
 ## 1. 结果与参照系
