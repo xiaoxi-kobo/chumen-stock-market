@@ -1,111 +1,115 @@
-# 楚门的股市（Chumen's Stock Market）
+English | [中文](README.zh.md)
 
-**一个把市场做成「楚门的世界」的模拟回测框架：币名匿名化、注入价格路径与同向新闻、加入伪造币，然后让 AI 每天自己决定——买什么、买多少、是否交易。所有决策、事实、工单、成交、理由全部落账可回放。**
+> Detailed docs under `docs/` are currently written in Chinese.
 
-> 配套项目：**知衡 · 自主投研引擎**（决策内核 / 事实快照 / 账本 / LLM planner）→ <https://github.com/xiaoxi-kobo/zhiheng-research>。
-> 本仓库只放**模拟市场实验**相关的通用核心：环境构造、干预、匿名化、时点纪律、AI planner 驱动、规则基线。个人数据、API key、真实持仓均不在仓库里。
+# Chumen's Stock Market (楚门的股市)
 
-研究原型，**不是投资建议**，也不构成任何策略推介。样本只有 16 个币 / 60 个交易日；下文所有数字都是实验记录，不是可承诺的收益。
+**A simulated backtesting framework that turns the market into "The Truman Show": coins are anonymized, price paths and matching news are injected, fake coins are added — then the AI decides every day for itself what to buy, how much, and whether to trade. Every decision, fact, task ticket, fill and rationale is recorded in a replayable ledger.**
 
-## 为什么需要「楚门」
+> Companion project: **Zhiheng · autonomous investment research engine** (decision kernel / fact snapshots / ledger / LLM planner) → <https://github.com/xiaoxi-kobo/zhiheng-research>.
+> This repository contains only the generic core for **simulated market experiments**: world construction, interventions, anonymization, point-in-time discipline, AI planner driving and rule baselines. Personal data, API keys and real positions are not included.
 
-直接拿 2024–2026 的真实历史考 AI 有两个致命问题：模型可能记得发生过什么（开卷）；以及你事后知道哪个币会涨，会不自觉把答案写进提示词或场景。这个框架的做法：
+Research prototype — **not investment advice**, and no strategy recommendation. The sample is just 16 coins / 60 trading days; every number below is an experiment record, not a promised return.
 
-1. **截断历史**：世界只给你 `close[d]` 及之前的 K 线；decision 在 tick `d` 收盘后做出，单在次日收盘成交（含 0.1% 手续费）。
-2. **匿名化**：15 个真实币 + 1 个伪造币 → 代号（如 `4ERF`=BTC、`KHVM`=KRONO、`PCF5`=BNB）；新闻标题里的币名同步替换。
-3. **场景注入**（`scenarios/*.json`）：在指定日注入价格路径（暴涨/暴跌）、同向合成新闻、伪造币随机游走；ground truth 落在 run 目录的 `interventions.json`（planner 看不到）。
-4. **时点纪律**：`Fact` 只包含 `available_ms <= tick` 的信息；worker 的只读工具也只取 `day <= today` 的收盘价与当时可见的 facts。
-5. **全 AI 决策**：每次唤醒由模型判断「保持实际持仓」还是给出目标组合权重；**是否调仓不是程序按周决定**。
-6. **留痕**：`ledger.jsonl`（事实/决策/成交/拒收）、`decisions.jsonl`、`daily.jsonl`、`fills.jsonl`、`worker_calls.jsonl`、`summary.json`。
+## Why "Truman"
 
-## 协议要点（都是引擎语义，不靠提示词自觉）
+Testing an AI directly on real 2024–2026 history has two fatal problems: the model may remember what happened (open book); and knowing afterwards which coin went up, one unconsciously writes the answer into the prompt or scenario. This framework's approach:
 
-- `Decision.action`：`publish`（给出目标权重，次日再平衡）/ `work`（开研究工单让通用 worker 去找证据）/ `wait`（保持实际持仓，不出新订单）。
-- `publish.target`：每项 0..1，总和 ≤ 1，余额为现金；空列表 = 有意清仓。**不给数量**，数量由执行层按账户快照算。
-- `why_better`：相对现仓最重要的变化、为什么值得付手续费；`rejudge_if`：下一个能改判的可观察条件。
-- 引擎侧有回归测试锁住 `wait` 语义：价格已变、AI 明确维持实际持仓 → **0 新订单**（见 `zhiheng-research` 的 `WaitSemanticsTests`）。
-- `--review-every N`：非复核日自动 `wait`（不调用模型）；但 scenario 预设的**重大事件日**（价格路径起点/伪造币起点）强制提前唤醒，并在 context 写入 `wake_reason`。
+1. **Truncated history**: the world only exposes candles up to `close[d]`; the decision is made after the tick `d` close and orders fill at the next close (0.1% fee).
+2. **Anonymization**: 15 real coins + 1 fake coin → codes (e.g. `4ERF`=BTC, `KHVM`=KRONO, `PCF5`=BNB); coin names in news headlines are replaced too.
+3. **Scenario injection** (`scenarios/*.json`): on chosen dates, inject price paths (pumps/crashes), same-direction synthetic news and a random walk for the fake coin; ground truth lands in the run directory's `interventions.json` (the planner cannot see it).
+4. **Point-in-time discipline**: a `Fact` only contains information with `available_ms <= tick`; the worker's read-only tools only see closes with `day <= today` and facts visible at the time.
+5. **All-AI decisions**: each wake-up, the model decides between "keep actual positions" and giving target portfolio weights; **whether to rebalance is not decided by a fixed weekly schedule in code**.
+6. **Audit trail**: `ledger.jsonl` (facts/decisions/fills/rejections), `decisions.jsonl`, `daily.jsonl`, `fills.jsonl`, `worker_calls.jsonl`, `summary.json`.
 
-## 目录
+## Protocol essentials (engine semantics, not prompt self-discipline)
+
+- `Decision.action`: `publish` (give target weights, rebalance next day) / `work` (open a research ticket so a general worker gathers evidence) / `wait` (keep actual positions, no new orders).
+- `publish.target`: each entry 0..1, total ≤ 1, remainder is cash; an empty list = intentional liquidation. **No quantities** — the execution layer computes quantities from the account snapshot.
+- `why_better`: the most important change versus current positions and why it is worth the fee; `rejudge_if`: the next observable condition that could flip the call.
+- The engine has regression tests locking the `wait` semantics: after a price change, if the AI explicitly keeps actual positions → **0 new orders** (see `WaitSemanticsTests` in `zhiheng-research`).
+- `--review-every N`: on non-review days it automatically `wait`s (no model call); but **major event days** preset by the scenario (start of a price path / start of the fake coin) force an early wake-up and write `wake_reason` into the context.
+
+## Layout
 
 ```
-chumen/                 simworld.py（世界+逐日循环）、worlddata.py（新闻/宏观/行情数据装载）、interventions.py（匿名化/伪造币/合成新闻/路径注入）
+chumen/                 simworld.py (world + daily loop), worlddata.py (news/macro/market data loading), interventions.py (anonymization / fake coin / synthetic news / path injection)
 scripts/
-  run_truman.py         跑一轮模拟（AI planner；可选 --prompt / --review-every / --no-worker）
-  run_rule_baselines.py 规则基线：top7_daily 与 top7_exposure_matched（同世界/同时点/同费用）
-scenarios/              round1 / round2 / demo_interventions（匿名映射、路径、伪造币、合成新闻）
-datasets/               round1 / round2 的完整输入数据（K 线 + 新闻 + 场景 + 那次运行的日志），可用 CHUMEN_DATA 直接指向
-configs/                16 币 universe 示例
-docs/                   truman-world / round1 / round2 / round3 / round3 分析 / 给专家的简报 / 引擎升级说明
+  run_truman.py         run one simulation round (AI planner; optional --prompt / --review-every / --no-worker)
+  run_rule_baselines.py rule baselines: top7_daily and top7_exposure_matched (same world / same timing / same fees)
+scenarios/              round1 / round2 / demo_interventions (anonymization maps, paths, fake coins, synthetic news)
+datasets/               full input data for round1 / round2 (candles + news + scenarios + that run's logs), point CHUMEN_DATA at it
+configs/                example 16-coin universe
+docs/                   truman-world / round1 / round2 / round3 / round3 analysis / brief for experts / engine upgrade notes
 ```
 
-## 快速开始
+## Quick start
 
 ```bash
-# 1) 两个仓库放同一父目录
+# 1) put both repositories under the same parent directory
 git clone https://github.com/xiaoxi-kobo/zhiheng-research.git
 git clone https://github.com/xiaoxi-kobo/chumen-stock-market.git
 cd chumen-stock-market
 
-# 2) 安装（模型层可选；AI planner 需要 pydantic-ai）
+# 2) install (model layer optional; AI planner needs pydantic-ai)
 pip install -e ../zhiheng-research[model]
 pip install -e .
 
-# 3) 数据：$CHUMEN_DATA 默认 ./data
-#   eval/klines-<SYM>.json  ← zhiheng-research/scripts/fetch_binance_klines_all.py
+# 3) data: $CHUMEN_DATA defaults to ./data
+#   eval/klines-<SYM>.json  <- zhiheng-research/scripts/fetch_binance_klines_all.py
 #   news/{gnews.jsonl, reddit.jsonl, binance_ann.jsonl, macro_fred.json, chain.json, fng.json}
-#   见 zhiheng-research/README 的数据抓取一节
+#   see the data-fetching section in zhiheng-research/README
 export CHUMEN_DATA=../zhiheng-research/data
 
-# 4) 只算规则基线（不花 LLM 额度，几十秒）
+# 4) rule baselines only (no LLM spend, takes seconds)
 python scripts/run_rule_baselines.py --scenario scenarios/round2.json --start 20376 --days 60
 
-# 5) 跑 AI（会消耗模型额度；key 只走环境变量）
+# 5) run AI (consumes model quota; key via environment only)
 export OPENCODE_GO_API_KEY=***
 python scripts/run_truman.py --days 60 --scenario scenarios/round2.json --start 2025-10-15 \
   --model deepseek-v4.1-flash --prompt expert_v1
 ```
 
-`run_truman.py` 额外参数：`--review-every N`（定期复核+重大事件唤醒）、`--no-worker`（关掉 worker）、`--base-url`（其他 OpenAI 兼容端点）。
+Extra `run_truman.py` flags: `--review-every N` (periodic review + major-event wake-up), `--no-worker` (disable worker), `--base-url` (another OpenAI-compatible endpoint).
 
-## 实验结果（2026-12-18，同一 60 天 / 16 币窗口，初始 1000）
+## Experimental results (2026-12-18, same 60-day / 16-coin window, initial 1000)
 
-| 运行 | 期末 | 收益 | Sharpe | 最大回撤 | 说明 |
+| Run | Final | Return | Sharpe | Max drawdown | Notes |
 |---|---|---|---|---|---|
-| 等权 16 币 | — | −4.9% | — | — | round2/3 同窗口 |
-| BTC 买入持有 | — | −18.5% | — | — | 同上 |
-| round1（2025-06-04，60 天） | 1015.38 | +1.54% | 0.44 | −16.35% | 全 AI 决策，新闻为主 |
-| round2（旧 harness） | 1002.86 | +0.29% | 0.30 | −17.26% | 60 天日常调仓，权重和均值 0.75 |
-| round3（plan-worker + 记忆 + 软纪律） | 974.93 | −2.51% | −0.63 | −8.13% | 64 决策，权重和均值 0.33，现金 66.5% |
-| 规则 top7_daily | 1165.98 | +16.60% | 1.98 | −15.08% | 每天买 7 日动量前 7 等权满仓，239 笔成交 |
-| 规则 top7_exposure_matched | 1072.81 | +7.28% | 2.15 | −4.22% | 选币同 top7，但总敞口 = round3 AI 当天目标权重和 |
+| Equal-weight 16 coins | — | −4.9% | — | — | round2/3 same window |
+| BTC buy & hold | — | −18.5% | — | — | same |
+| round1 (2025-06-04, 60 days) | 1015.38 | +1.54% | 0.44 | −16.35% | all-AI decisions, news-driven |
+| round2 (old harness) | 1002.86 | +0.29% | 0.30 | −17.26% | daily rebalancing for 60 days, mean weight sum 0.75 |
+| round3 (plan-worker + memory + soft discipline) | 974.93 | −2.51% | −0.63 | −8.13% | 64 decisions, mean weight sum 0.33, cash 66.5% |
+| rule top7_daily | 1165.98 | +16.60% | 1.98 | −15.08% | buy the top 7 by 7-day momentum equally every day, fully invested, 239 fills |
+| rule top7_exposure_matched | 1072.81 | +7.28% | 2.15 | −4.22% | same coin selection as top7, but total exposure = round3 AI's target weight sum that day |
 
-**round3 归因（详见 `docs/truman-round3-analysis.md`）**：AI 过度保守（目标权重和均值 0.33，单币最高 0.18，现金 66.5%）+ 卖价锚定/流动性否决，导致卖掉后的 KHVM（区间 +181.9%）与低估的 K94C（+92.6%）都没吃住；同敞口下规则 top7 跑出 +7.28% → 差的是「选币/持仓行为」，不是市场。窗口仅一段，提示词也未冻结，不能当作「AI 不行」的定论；它是开发集上的对照组。
+**round3 attribution (see `docs/truman-round3-analysis.md`)**: the AI was overly conservative (mean target weight sum 0.33, max single coin 0.18, cash 66.5%) plus sell-price anchoring / liquidity veto, so after selling it missed KHVM (+181.9% over the range) and the undervalued K94C (+92.6%); with the same exposure the rule top7 made +7.28% → the shortfall is selection/holding behaviour, not the market. Only one window and prompts were not frozen; this is not a verdict that "AI can't do it" — it is a control group on the dev set.
 
-5 天 smoke（2026-12-18，只验证协议行为，不看收益）：`anti_conservative_v1` 期末 1016.37（+1.64%，敞口 0.80/0.79/0.85）；`expert_v1` 期末 1007.57（+0.76%，敞口 0.47→0.55，5 天全 publish）。
+5-day smoke (2026-12-18, protocol behaviour only, not returns): `anti_conservative_v1` ended at 1016.37 (+1.64%, exposure 0.80/0.79/0.85); `expert_v1` ended at 1007.57 (+0.76%, exposure 0.47→0.55, `publish` all 5 days).
 
-## 两次受控对照：权重 vs 选股
+## Two controlled comparisons: weights vs stock selection
 
-每个 run 目录跑完自动生成 `ablation.json`（`scripts/ablation_report.py`，只读账本、不调模型）：
+Each run directory generates `ablation.json` automatically when it finishes (`scripts/ablation_report.py`; reads the ledger only, makes no model calls):
 
-- **W-test（固定持仓看权重）**：名单固定为 AI 选的币、总仓位 W 不变，只把 AI 权重换成等权。
-- **S-test（固定等权看选股）**：两边等权、总仓位 W 不变，AI 名单 vs 同池 7 日涨幅前 n 名（n 同 AI 币数）。
+- **W-test (fix holdings, judge weights)**: the basket is fixed to the AI's picks and total position W is unchanged; only the AI's weights are replaced by equal weight.
+- **S-test (fix equal weight, judge selection)**: both sides are equal-weighted and total position W is unchanged; the AI's basket vs. the top-n by 7-day return from the same pool (n = number of AI coins).
 
-| 窗口 | AI 原始 | 同名单等权 | 七日排名等权 | W-test | S-test |
+| Window | AI as-is | Same basket, equal weight | 7-day rank, equal weight | W-test (AI weights − equal) | S-test (AI − 7-day rank) |
 |---|---|---|---|---|---|
-| R4b 2025-10-15→12-13 | 959.37 | 1012.78 | 1107.01 | +53.41 | −94.23 |
-| fresh2 2025-08-05→10-03 | 1210.05 | 1283.63 | 1285.15 | +73.58 | −1.52 |
+| R4b 2025-10-15→12-13 | 959.37 | 1012.78 | 1107.01 | −53.41 | −94.23 |
+| fresh2 2025-08-05→10-03 | 1210.05 | 1283.63 | 1285.15 | −73.58 | −1.52 |
 
-两个窗口里 AI 的权重分配都不如等权；选股也都没跑赢七日排名（R4b 明显落后，fresh2 打平）。细节见 `docs/ablation.md`。
+In both windows the AI's weighting was worse than equal weight; its stock selection also failed to beat the 7-day ranking (clearly behind in R4b, a tie in fresh2). Details in `docs/ablation.md`.
 
-## 已知边界与诚实声明
+## Known limits and honest disclosure
 
-- 16 个币、60 个交易日 = 开发集；没有任何统计显著性可言，换窗口/换种子可能完全不同。
-- 免费模型不可用（OpenCode 免费目录已报 `FreeUsageLimitError`），实验消耗订阅额度。
-- 数据来自公开接口 + 本地缓存；`klines` 抓的是「当前上市交易对」，**不含已退市币**（幸存者偏差）；做正式评测需补退市历史。
-- 结果依赖模型版本与提示词；本仓库的 `prompts/` 在 `zhiheng-research` 里，改提示词会改变行为。
-- `--review-every` 的「重大事件」目前按场景预设的路径起点认定，是楚门环境内的代理指标；真实部署的重大事件判定尚未实现。
-- 未实现：真实券商执行、滑点/部分成交的完整订单簿模型、资金费率。
+- 16 coins, 60 trading days = a development set; nothing here is statistically significant, and another window/seed may look completely different.
+- Free models are not usable (the OpenCode free catalog already returns `FreeUsageLimitError`); experiments consume subscription quota.
+- Data comes from public endpoints plus a local cache; `klines` fetches "currently listed pairs" and **excludes delisted coins** (survivorship bias); a formal evaluation needs delisted history.
+- Results depend on model version and prompt; the `prompts/` used here live in `zhiheng-research`, and editing prompts changes behaviour.
+- The "major events" of `--review-every` are currently the preset scenario path starts — a proxy inside the Truman world; real-deployment major-event detection is not implemented.
+- Not implemented: real broker execution, full order-book models with slippage/partial fills, funding rates.
 
 ## License
 
