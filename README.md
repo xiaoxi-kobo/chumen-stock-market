@@ -58,10 +58,10 @@ pip install -e .
 # 3) data: $CHUMEN_DATA defaults to ./data
 #   eval/klines-<SYM>.json  <- zhiheng-research/scripts/fetch_binance_klines_all.py
 #   news/{gnews.jsonl, reddit.jsonl, binance_ann.jsonl, macro_fred.json, chain.json, fng.json}
-#   see the data-fetching section in zhiheng-research/README
+#   fetched by zhiheng-research/scripts/fetch_binance_klines_all.py and fetch_*.py
 export CHUMEN_DATA=../zhiheng-research/data
 
-# 4) rule baselines only (no LLM spend, takes seconds)
+# 4) rule baselines only (no LLM spend, takes tens of seconds)
 python scripts/run_rule_baselines.py --scenario scenarios/round2.json --start 20376 --days 60
 
 # 5) run AI (consumes model quota; key via environment only)
