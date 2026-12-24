@@ -56,7 +56,7 @@ pip install -e .
 # 3) 数据：$CHUMEN_DATA 默认 ./data
 #   eval/klines-<SYM>.json  ← zhiheng-research/scripts/fetch_binance_klines_all.py
 #   news/{gnews.jsonl, reddit.jsonl, binance_ann.jsonl, macro_fred.json, chain.json, fng.json}
-#   见 zhiheng-research/README 的数据抓取一节
+#   由 zhiheng-research/scripts/fetch_binance_klines_all.py 与 fetch_*.py 抓取
 export CHUMEN_DATA=../zhiheng-research/data
 
 # 4) 只算规则基线（不花 LLM 额度，几十秒）
