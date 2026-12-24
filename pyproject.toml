@@ -3,10 +3,10 @@ name = "chumen-stock-market"
 version = "0.1.0"
 description = "楚门的股市 · an all-AI-decision simulated market harness (anonymized assets, synthetic news, point-in-time facts)"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["zhiheng-research"]
 
 [project.optional-dependencies]
-model = ["pydantic-ai-slim==2.81.0"]
+model = ["pydantic-ai-slim==2.81.0", "openai>=1.0"]
 
 [build-system]
 requires = ["setuptools>=68"]
