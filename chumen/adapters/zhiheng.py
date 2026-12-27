@@ -62,6 +62,7 @@ def wrap_planner_for_zhiheng(planner: Any):
                 as_of=int(acct_raw.get('as_of', ctx.get('as_of', 0))),
                 open_orders=list(acct_raw.get('open_orders') or []),
                 stale_prices=list(acct_raw.get('stale_prices') or []),
+                tradable_prices=dict(acct_raw.get('tradable_prices') or {}),
             )
             mem = ctx.get('memory') or {}
             obs = Observation(
@@ -125,7 +126,8 @@ def build_zhiheng_engine(*, planner: Any, readers: dict[str, Any], slots: int = 
 
 async def run_with_zhiheng(closes, start_day, days, scenario=None, *, budget=400_000, planner=None,
                            world=None, timeout=30, verbose=False, init_cash=1000.0, log_dir=None,
-                           fill_ratio=1.0, worker=None, fee=0.001):
+                           fill_ratio=1.0, worker=None, fee=0.001, slippage_bps: float = 0.0,
+                           seed: int | None = None):
     """显式使用知衡编排引擎（ResearchEngine + SQLite Ledger）运行楚门逐日模拟。"""
     require_zhiheng()
     from ..simworld import run_world
@@ -133,5 +135,6 @@ async def run_with_zhiheng(closes, start_day, days, scenario=None, *, budget=400
         closes, start_day, days, scenario=scenario, budget=budget, planner=planner,
         world=world, timeout=timeout, verbose=verbose, init_cash=init_cash,
         log_dir=log_dir, fill_ratio=fill_ratio, worker=worker, fee=fee,
+        slippage_bps=slippage_bps, seed=seed,
         use_zhiheng_engine=True,
     )

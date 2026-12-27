@@ -179,9 +179,7 @@ def build_memory(*, day, date, equity, cash, positions, prices, daily_log, decis
         mine = equity / init_cash - 1
         bench = dict(ew_pct=round(ew * 100, 2), your_pct=round(mine * 100, 2),
                      excess_vs_ew_pct=round((mine - ew) * 100, 2))
-        b = closes.get('4ERFUSDT')
-        if b and start_day in b and day in b and float(b[start_day]) > 0:
-            bench['btc_pct'] = round((float(b[day]) / float(b[start_day]) - 1) * 100, 2)
+        # 匿名化场景下严禁硬编码代号透出 btc_pct（防止反推出真币身份）
     return dict(day=day, date=date, equity=round(equity, 2), bench=bench,
                 positions=pweights,
                 cash_pct=round(100.0 * cash / equity, 1) if equity else None,
@@ -198,6 +196,17 @@ def build_d_context(*, neutral_ctx, account, memory, revision):
     ctx['memory'] = memory
     ctx['revision'] = revision
     return ctx
+
+
+def _tradable_prices_from_account(acct_row: dict) -> dict[str, float]:
+    """提取可成交价格表，严格排除 stale_prices 避免停牌日按陈旧价伪成交。"""
+    if isinstance(acct_row.get('tradable_prices'), dict) and acct_row['tradable_prices']:
+        return {k: float(v) for k, v in acct_row['tradable_prices'].items() if v is not None and float(v) > 0}
+    stale = set(acct_row.get('stale_prices') or [])
+    return {
+        k: float(v) for k, v in (acct_row.get('prices') or {}).items()
+        if k not in stale and v is not None and float(v) > 0
+    }
 
 
 def replay_window(run_dir: Path, targets: dict, *, init_cash: float = 100000.0,
@@ -231,14 +240,17 @@ def replay_window(run_dir: Path, targets: dict, *, init_cash: float = 100000.0,
     for day in days:
         date = _date_of(day)
         prices = {k: float(v) for k, v in (accounts[day].get('prices') or {}).items()}
+        tradable_prices = _tradable_prices_from_account(accounts[day])
 
-        # 1) 结算昨日挂单（当日收盘价，0.1% 费）
+        # 1) 结算昨日挂单（当日真实可成交收盘价，排除停牌陈旧价，0.1% 费；缺价顺延）
         for ob in [x for x in pending if x['due_day'] == day]:
+            carry = []
             for o in ob['orders']:
                 s = o['symbol']
-                if s not in prices:
+                if s not in tradable_prices:
+                    carry.append(dict(o))
                     continue
-                px = prices[s]
+                px = tradable_prices[s]
                 q = o['qty']
                 if q <= 0:
                     continue
@@ -262,6 +274,8 @@ def replay_window(run_dir: Path, targets: dict, *, init_cash: float = 100000.0,
                 fills_log.append(dict(day=day, date=date, symbol=s, side=o['side'],
                                       qty=q, price=px, fee=round(f, 4)))
             pending.remove(ob)
+            if carry:
+                pending.append(dict(due_day=day + 1, orders=carry))
 
         # 2) 收盘盯市 + D 自己的账户快照
         equity = round(cash + sum(q * prices.get(s, 0.0) for s, q in pos.items()), 6)

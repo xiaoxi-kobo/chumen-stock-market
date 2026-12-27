@@ -84,6 +84,16 @@ def _qvols(universe):
     return out
 
 
+MACRO_DEFAULT_LAGS: dict[str, int] = {
+    'SP500': 1,
+    'NASDAQCOM': 1,
+    'VIXCLS': 1,
+    'DGS10': 2,
+    'DCOILWTICO': 2,
+    'DTWEXBGS': 7,
+}
+
+
 def _is_gnews_pt_row(row: dict) -> bool:
     """识别受 Google News 美西自然日截断（07:00/08:00 UTC）影响的历史新闻记录。"""
     if row.get('source') == 'synthetic':
@@ -91,7 +101,7 @@ def _is_gnews_pt_row(row: dict) -> bool:
     if row.get('_feed') == 'gnews':
         return True
     q = str(row.get('query') or '')
-    if q.startswith('kw:') or q in ('name', 'macro'):
+    if q.startswith(('kw:', 'name:', 'macro:')) or q in ('name', 'macro'):
         return True
     return False
 
@@ -110,7 +120,8 @@ def _shift_date_str(date_str: str, lag_days: int) -> str:
 class WorldData:
     def __init__(self, closes, universe, *, news_rows=(), reddit_rows=(), macro=None, chain=None,
                  fng=None, funding=None, qvol=None, aliased=False, btc_symbol='BTCUSDT',
-                 macro_lag_days: int = 0, gnews_lag_days: int = 0,
+                 macro_lag_days: int = 1, gnews_lag_days: int = 1,
+                 exclude_macro: bool = True, macro_lag_map: dict[str, int] | None = None,
                  strict_anon: bool = False, start_day: int | None = None):
         # aliased：币名已匿名化（不得向 AI 暴露反推真币基准）；strict_anon：启用虚拟相对日期
         self.aliased, self.btc_symbol = bool(aliased), btc_symbol
@@ -118,6 +129,11 @@ class WorldData:
         self.start_day = int(start_day) if start_day is not None else None
         self.macro_lag_days = max(0, int(macro_lag_days))
         self.gnews_lag_days = max(0, int(gnews_lag_days))
+        self.exclude_macro = bool(exclude_macro)
+        self.macro_lag_map: dict[str, int] | None = (
+            {str(k).upper(): max(0, int(v)) for k, v in macro_lag_map.items()}
+            if macro_lag_map is not None else None
+        )
         self.closes, self.universe = closes, list(universe)
         self.qvol = qvol if qvol is not None else _qvols(universe)
         self.news = {}
@@ -357,16 +373,25 @@ class WorldData:
                                 value=str(round(sum(pair_corrs) / len(pair_corrs), 3)),
                                 source='world', ref='sim://klines',
                                 available=tick, expires=tick + 48))
-        # 宏观（FRED 日度，从 macro_lag_days 起往前找最近一个可用交易日，防发布滞后前视）
-        for k, series in self.macro.items():
-            for back in range(self.macro_lag_days, self.macro_lag_days + 6):
-                ks = str(d - back)
-                v = series[ks] if ks in series else series.get(d - back)   # 不能用 or：值为 0 时会被误判为缺失
-                if v is not None:
-                    out.append(dict(id=f'macro_{k}:{day}', subject='MARKET', metric=f'macro_{k}',
-                                    value=str(round(float(v), 2)), source='world', ref=f'FRED:{k}',
-                                    available=tick, expires=tick + 72))
-                    break
+        # 宏观（FRED 日度）：默认 exclude_macro=True 防发布滞后前视；显式启用时按序列安全滞后取值
+        if not self.exclude_macro:
+            for k, series in self.macro.items():
+                k_up = str(k).upper()
+                if self.macro_lag_map is not None:
+                    lag = self.macro_lag_map.get(k_up, self.macro_lag_days)
+                elif self.macro_lag_days > 0:
+                    lag = max(self.macro_lag_days, MACRO_DEFAULT_LAGS.get(k_up, self.macro_lag_days))
+                else:
+                    # 显式 macro_lag_days=0 回退旧兼容口径
+                    lag = 0
+                for back in range(lag, lag + 6):
+                    ks = str(d - back)
+                    v = series[ks] if ks in series else series.get(d - back)   # 不能用 or：值为 0 时会被误判为缺失
+                    if v is not None:
+                        out.append(dict(id=f'macro_{k}:{day}', subject='MARKET', metric=f'macro_{k}',
+                                        value=str(round(float(v), 2)), source='world', ref=f'FRED:{k}',
+                                        available=tick, expires=tick + 72))
+                        break
         # 链上：TVL / 稳定币总市值（十亿美元）
         for k, label in (('tvl', 'tvl_busd'), ('stablecoin', 'stablecoin_busd')):
             series = self.chain.get(k) or {}

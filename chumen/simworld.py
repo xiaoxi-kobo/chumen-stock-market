@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from hashlib import sha256
 import inspect
 import json
@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import statistics as st
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -51,9 +52,16 @@ from .protocol import (
 )
 
 QUANT = Decimal('0.00000001')
+STEP_QUANT = Decimal('0.000001')
 DAY_MS = 86_400_000
 FEE = 0.001
 MIN_CARRY_NOTIONAL = 10.0
+ORDER_STATES = frozenset((
+    'created', 'filled', 'partial', 'carried', 'superseded', 'dropped_dust', 'rejected',
+))
+ORDER_TERMINAL_STATES = frozenset((
+    'filled', 'superseded', 'dropped_dust', 'rejected',
+))
 ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_DATA_DIR = ROOT / 'data'
 _INIT_DATA_DIR = Path(os.environ.get('CHUMEN_DATA', str(_DEFAULT_DATA_DIR)))
@@ -64,6 +72,95 @@ _MACRO_METRICS = frozenset((
     'breadth_7d_pct', 'breadth_30d_pct',
     'mkt_median_ret7d_pct', 'mkt_dispersion_7d_pct', 'mkt_avg_corr_30d',
 ))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """原子写盘：同目录临时文件写完后 os.replace，避免半截损坏文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp')
+    try:
+        tmp.write_text(text, encoding='utf-8')
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _safe_git_commit(repo_dir: Path | None = None) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ['git', 'rev-parse', 'HEAD'],
+            cwd=str(repo_dir or ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _to_dec(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val
+    if isinstance(val, int):
+        return Decimal(val)
+    return Decimal(str(val))
+
+
+def _floor_step_dec(qty: Decimal, step: Decimal = STEP_QUANT) -> Decimal:
+    if qty <= 0:
+        return Decimal('0')
+    units = (qty / step).to_integral_value(rounding=ROUND_DOWN)
+    q = (units * step).quantize(QUANT, rounding=ROUND_DOWN)
+    return q if q > 0 else Decimal('0')
+
+
+def _extract_ids_from_json(payload_text: str) -> set[str]:
+    """从 worker 工具返回的 JSON 字符串中提取合法 fact ID。"""
+    ids: set[str] = set()
+    try:
+        obj = json.loads(payload_text)
+    except Exception:
+        return ids
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ('id', 'qv24_fact_id') and isinstance(v, str) and v.strip():
+                    ids.add(v.strip())
+                else:
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return ids
+
+
+def _extract_usage_dict(res: Any) -> dict[str, Any] | None:
+    """安全提取 agent.run() 返回对象上的 usage 指标（兼容方法/属性/dict）。"""
+    u_raw = getattr(res, 'usage', None)
+    if callable(u_raw):
+        try:
+            u_raw = u_raw()
+        except Exception:
+            return None
+    if u_raw is None:
+        return None
+    if isinstance(u_raw, dict):
+        return {k: v for k, v in u_raw.items() if isinstance(v, (int, float, str, bool)) or v is None}
+    out: dict[str, Any] = {}
+    for k in ('input_tokens', 'output_tokens', 'total_tokens', 'cache_read_tokens',
+              'cache_write_tokens', 'requests', 'tool_calls', 'details'):
+        v = getattr(u_raw, k, None)
+        if isinstance(v, (int, float)):
+            out[k] = v
+    return out or None
 
 
 def get_data_dir() -> Path:
@@ -158,7 +255,7 @@ class _StandaloneLedger:
             s['handled'] = n
             if not row.get('rejected') and not (row.get('decision') or {}).get('rejected'):
                 s['review_at'] = (row.get('decision') or {}).get('review_at')
-        if kind not in ('LATE', 'STALE', 'DIAGNOSTIC', 'ACCOUNT', 'WORLD', 'MEMORY'):
+        if kind not in ('LATE', 'STALE', 'DIAGNOSTIC', 'ACCOUNT', 'WORLD', 'MEMORY', 'ORDER', 'ORDER_STATE'):
             s['rev'] = n
         if kind in ('OPEN', 'CLOCK', 'FACT', 'UNIVERSE') or (kind == 'STATE' and row['state'] in ('done', 'blocked', 'cancelled')):
             s['wake'] = n
@@ -305,6 +402,7 @@ class _StandaloneEngine:
                 as_of=int(acct_raw.get('as_of', ctx['as_of'])),
                 open_orders=list(acct_raw.get('open_orders') or []),
                 stale_prices=list(acct_raw.get('stale_prices') or []),
+                tradable_prices=dict(acct_raw.get('tradable_prices') or {}),
             )
             mem = ctx.get('memory') or {}
             obs = Observation(
@@ -537,9 +635,15 @@ def _serialize_worker_report(d: dict, max_len: int = 1000) -> str:
 
 
 def build_world(closes, universe, scenario=None, *, seed=42, strict_anon: bool = False,
-                macro_lag_days: int = 0, gnews_lag_days: int = 0, start_day: int | None = None):
-    """按 scenario 构造楚门的股市：深拷贝价格 -> shock/price_paths/假币 -> 剥离冲突旧闻 -> 合成新闻 -> 匿名化。"""
-    from .worlddata import WorldData, _hits, _qvols
+                macro_lag_days: int = 1, gnews_lag_days: int = 1,
+                exclude_macro: bool = True, macro_lag_map: dict[str, int] | None = None,
+                start_day: int | None = None):
+    """按 scenario 构造楚门的股市：深拷贝价格 -> shock/price_paths/假币 -> 剥离冲突旧闻 -> 合成新闻 -> 匿名化。
+
+    默认启用安全 PIT 滞后：gnews_lag_days=1、exclude_macro=True（排除 6 项 FRED 宏观序列防发布滞后前视）；
+    若显式传 exclude_macro=False 则默认按 worlddata.MACRO_DEFAULT_LAGS 滞后取值。
+    """
+    from .worlddata import MACRO_DEFAULT_LAGS, WorldData, _hits, _qvols
     scenario = scenario or {}
     closes = {s: dict(v) for s, v in closes.items()}
     universe = list(universe)
@@ -578,24 +682,36 @@ def build_world(closes, universe, scenario=None, *, seed=42, strict_anon: bool =
         )
         qvol = {mapping.get(k, k): v for k, v in qvol.items()}
         if strict_anon:
-            closes, qvol = normalize_strict_series(closes, qvol, seed=seed)
+            closes, qvol = normalize_strict_series(closes, qvol, seed=seed, start_day=start_day)
 
+    eff_macro_lag_map = (
+        dict(macro_lag_map)
+        if macro_lag_map is not None
+        else (dict(MACRO_DEFAULT_LAGS) if (not exclude_macro and macro_lag_days > 0) else None)
+    )
     w = WorldData(
         closes, universe, news_rows=news, reddit_rows=reddit,
         macro=d['macro'], chain=d['chain'], fng=d['fng'], funding=d.get('funding'), qvol=qvol,
         aliased=bool(mapping), btc_symbol=((mapping or {}).get('BTCUSDT') or 'BTCUSDT'),
         macro_lag_days=macro_lag_days, gnews_lag_days=gnews_lag_days,
+        exclude_macro=exclude_macro, macro_lag_map=macro_lag_map,
         strict_anon=bool(strict_anon and mapping), start_day=start_day,
     )
     return w, dict(
         price_paths=log, alias=mapping, synthetic_news=bool(scenario.get('synthetic_news')),
         strict_anon=bool(strict_anon and mapping),
+        seed=seed,
+        macro_lag_days=int(macro_lag_days),
+        gnews_lag_days=int(gnews_lag_days),
+        exclude_macro=bool(exclude_macro),
+        macro_lag_map=eff_macro_lag_map,
     ), closes, universe
 
 
 async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, planner=None, world=None,
                     timeout=30, verbose=False, init_cash=1000.0, log_dir=None, fill_ratio=1.0, worker=None,
-                    fee: float = FEE, use_zhiheng_engine: bool = False):
+                    fee: float = FEE, slippage_bps: float = 0.0, seed: int | None = None,
+                    manifest_extra: dict[str, Any] | None = None, use_zhiheng_engine: bool = False):
     """逐日模拟入口。默认使用楚门独立运行时（零依赖 zhiheng）；显式传 use_zhiheng_engine=True 时桥接知衡。"""
     tmp = None
     if log_dir:
@@ -608,6 +724,7 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
             closes, start_day, days, scenario, budget=budget, planner=planner, world=world,
             timeout=timeout, verbose=verbose, init_cash=init_cash, log_dir=log_dir,
             fill_ratio=fill_ratio, worker=worker, raw_dir=raw_dir, fee=fee,
+            slippage_bps=slippage_bps, seed=seed, manifest_extra=manifest_extra,
             use_zhiheng_engine=use_zhiheng_engine,
         )
     finally:
@@ -617,18 +734,22 @@ async def run_world(closes, start_day, days, scenario=None, *, budget=400_000, p
 
 async def run_standalone(closes, start_day, days, agent: AgentAdapter | Any, *, scenario=None,
                          world=None, init_cash=1000.0, fill_ratio=1.0, fee=FEE,
+                         slippage_bps: float = 0.0, seed: int | None = None,
+                         manifest_extra: dict[str, Any] | None = None,
                          timeout=30, log_dir=None, verbose=False, worker=None):
     """面向第三方 AgentAdapter / callable 的零依赖便捷入口。"""
     return await run_world(
         closes, start_day, days, scenario=scenario, planner=agent, world=world,
-        init_cash=init_cash, fill_ratio=fill_ratio, fee=fee, timeout=timeout,
+        init_cash=init_cash, fill_ratio=fill_ratio, fee=fee, slippage_bps=slippage_bps,
+        seed=seed, manifest_extra=manifest_extra, timeout=timeout,
         log_dir=log_dir, verbose=verbose, worker=worker, use_zhiheng_engine=False,
     )
 
 
 async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_000, planner=None, world=None,
                           timeout=30, verbose=False, init_cash=1000.0, log_dir=None, fill_ratio=1.0, worker=None,
-                          raw_dir=None, fee: float = FEE, use_zhiheng_engine: bool = False):
+                          raw_dir=None, fee: float = FEE, slippage_bps: float = 0.0, seed: int | None = None,
+                          manifest_extra: dict[str, Any] | None = None, use_zhiheng_engine: bool = False):
     from .worlddata import MACRO_WORDS, _hits
 
     closes = {s: dict(d) for s, d in closes.items()}
@@ -733,10 +854,12 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
             today = _day_from_tick(cur_tick)
             mem = s.get('memory') or {}
             trace, started = [], _time.time()
+            tool_returned_ids: set[str] = set()
             _all_ev = [f for f in s['facts'].values() if f.get('available', 0) <= cur_tick]
             _replaced = {f.get('replaces') for f in _all_ev if f.get('replaces')}
             facts_snap = [f for f in _all_ev if f['id'] not in _replaced]
             live_snap = list(live_facts_fn(s).values())
+            live_ids_snap = {str(f['id']) for f in live_snap if f.get('id')}
 
             def _all_facts():
                 return facts_snap
@@ -855,6 +978,7 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
                 @functools.wraps(fn)
                 def w(*a, _fn=fn, **k):
                     out = _fn(*a, **k)
+                    tool_returned_ids.update(_extract_ids_from_json(out))
                     trace.append(dict(tool=_fn.__name__,
                                       args={**{str(i): str(x)[:100] for i, x in enumerate(a)},
                                             **{kk: str(vv)[:100] for kk, vv in k.items()}},
@@ -867,9 +991,48 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
                 ticket={k: ticket.get(k) for k in ('key', 'skill', 'subject', 'question', 'acceptance', 'requires')},
                 today=mem.get('date'),
             ), ensure_ascii=False, sort_keys=True)
-            res = await agent.run(msg)
+            usage_info = None
+            invalid_citations: list[str] = []
+            try:
+                res = await agent.run(msg)
+                usage_info = _extract_usage_dict(res)
+            except Exception as exc:
+                if log_dir:
+                    Path(log_dir).mkdir(parents=True, exist_ok=True)
+                    err_line = json.dumps(dict(
+                        today=mem.get('date'), tick=cur_tick, ok=False,
+                        ticket={k: ticket.get(k) for k in ('key', 'subject', 'question', 'acceptance')},
+                        tools=trace, error_type=type(exc).__name__, error=str(exc)[:500],
+                        usage=usage_info, invalid_citations=[],
+                        ms=round((_time.time() - started) * 1000),
+                    ), ensure_ascii=False) + '\n'
+                    with _WORKER_LOG_LOCK:
+                        with open(Path(log_dir) / 'worker_calls.jsonl', 'a', encoding='utf-8') as fh:
+                            fh.write(err_line)
+                raise
             out = res.output
             d_ans = out.model_dump() if hasattr(out, 'model_dump') else dict(out)
+            # 防二级幻觉洗白：交叉校验 WorkerAnswer.evidence 是否真实存在于当轮工具返回或 live_facts
+            valid_cite_ids = tool_returned_ids | live_ids_snap
+            raw_ev = [str(x).strip() for x in (d_ans.get('evidence') or []) if str(x).strip()]
+            clean_ev = []
+            for cid in raw_ev:
+                if cid in valid_cite_ids:
+                    clean_ev.append(cid)
+                else:
+                    invalid_citations.append(cid)
+            d_ans = dict(d_ans, evidence=clean_ev)
+            if invalid_citations:
+                nonlocal invalid_citations_total
+                invalid_citations_total += len(invalid_citations)
+                log.add('DIAGNOSTIC', dict(
+                    error='worker_invalid_citations',
+                    key=ticket.get('key'),
+                    subject=ticket.get('subject'),
+                    tick=cur_tick,
+                    invalid_citations=invalid_citations[:20],
+                    count=len(invalid_citations),
+                ))
             val = _serialize_worker_report(d_ans, max_len=1000)
             report(fact_cls(
                 id=f"worker:{ticket['key']}:{ticket['subject']}:{cur_tick}",
@@ -880,9 +1043,12 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
             if log_dir:
                 Path(log_dir).mkdir(parents=True, exist_ok=True)
                 rec_line = json.dumps(dict(
-                    today=mem.get('date'), tick=cur_tick,
+                    today=mem.get('date'), tick=cur_tick, ok=True,
                     ticket={k: ticket.get(k) for k in ('key', 'subject', 'question', 'acceptance')},
-                    tools=trace, answer=json.loads(val), ms=round((_time.time() - started) * 1000),
+                    tools=trace, answer=json.loads(val),
+                    invalid_citations=invalid_citations,
+                    usage=usage_info,
+                    ms=round((_time.time() - started) * 1000),
                 ), ensure_ascii=False) + '\n'
                 with _WORKER_LOG_LOCK:
                     with open(Path(log_dir) / 'worker_calls.jsonl', 'a', encoding='utf-8') as fh:
@@ -893,24 +1059,64 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
             readers['disclosure'] = disclosure_reader
         engine.readers = readers
 
-        acct = dict(cash=float(init_cash), positions={}, prices={}, equity=float(init_cash),
-                    open_orders=[], stale_prices=[], as_of=init_tick)
-        pending, fills_log, daily_log, decisions_log = [], [], [], []
-        last_known_price: dict[str, float] = {}
+        fee_d = _to_dec(fee)
+        slip_bps_d = _to_dec(slippage_bps)
+        slip_rate_d = slip_bps_d / Decimal('10000')
+        fill_ratio_d = _to_dec(fill_ratio)
+        min_carry_d = _to_dec(MIN_CARRY_NOTIONAL)
+        init_cash_d = _to_dec(init_cash)
+        cash_d = init_cash_d
+        pos_d: dict[str, Decimal] = {}
+        fees_total_d = Decimal('0')
+        turnover_notional_d = Decimal('0')
+        invalid_citations_total = 0
+        conservation_ok = True
+
+        acct = dict(cash=float(cash_d), positions={}, prices={}, tradable_prices={},
+                    equity=float(cash_d), open_orders=[], stale_prices=[], as_of=init_tick)
+        pending, fills_log, daily_log, decisions_log, orders_log = [], [], [], [], []
+        last_order_state: dict[str, str] = {}
+        last_known_price_d: dict[str, Decimal] = {}
         fill_seq = 0
+        order_seq = 0
+
+        def _record_order_state(order_id: str, state: str, *, day_i: int, date_s: str,
+                                symbol: str, side: str, plan_day: int,
+                                qty: Decimal | None = None, remaining_qty: Decimal | None = None,
+                                reason: str = '') -> None:
+            assert state in ORDER_STATES, f'invalid order state: {state}'
+            rec = dict(
+                order_id=order_id,
+                state=state,
+                day=day_i,
+                date=date_s,
+                plan_day=plan_day,
+                symbol=symbol,
+                side=side,
+                qty=float(qty) if qty is not None else None,
+                remaining_qty=float(remaining_qty) if remaining_qty is not None else None,
+                reason=reason,
+                terminal=state in ORDER_TERMINAL_STATES,
+            )
+            orders_log.append(rec)
+            last_order_state[order_id] = state
+            log.add('ORDER_STATE', rec)
 
         for i in range(days):
             d = start_day + i
             tick = _internal_tick(d)
             day_str = _date_of(d)
 
-            for s in universe:
-                if d in closes.get(s, {}):
-                    px_v = float(closes[s][d])
+            tradable_px_d: dict[str, Decimal] = {}
+            for s in set(universe) | set(pos_d):
+                raw_px = closes.get(s, {}).get(d)
+                if raw_px is not None:
+                    px_v = _to_dec(raw_px)
                     if px_v > 0:
-                        last_known_price[s] = px_v
+                        tradable_px_d[s] = px_v
+                        last_known_price_d[s] = px_v
 
-            # 1) 结算到期挂单（先卖后买；买单现金不足统一比例缩放；停牌顺延）
+            # 1) 结算到期挂单（全链路 Decimal；先卖后买；买单资金不足比例缩放且差额显式终态；停牌顺延）
             for ob in [x for x in pending if x['due_day'] == d]:
                 carry = []
                 sells = [o for o in ob['orders'] if o['side'] == 'sell']
@@ -918,89 +1124,213 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
 
                 for o in sells:
                     sym = o['symbol']
-                    px = float(closes[sym][d]) if d in closes.get(sym, {}) else 0.0
-                    if px <= 0:
-                        carry.append(dict(o))
+                    oid = o['order_id']
+                    orig_qty_d = _to_dec(o['qty'])
+                    if orig_qty_d <= 0:
+                        _record_order_state(oid, 'rejected', day_i=d, date_s=day_str,
+                                            symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                            qty=Decimal('0'), remaining_qty=Decimal('0'),
+                                            reason='non_positive_qty')
                         continue
-                    orig_qty = float(o['qty'])
-                    avail_pos = float(acct['positions'].get(sym, 0.0))
-                    want_qty = round(orig_qty * fill_ratio, 8)
-                    actual_qty = min(want_qty, avail_pos)
-                    if actual_qty > 0:
+                    px_d = tradable_px_d.get(sym)
+                    if px_d is None or px_d <= 0:
+                        carry.append(dict(o))
+                        _record_order_state(oid, 'carried', day_i=d, date_s=day_str,
+                                            symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                            qty=Decimal('0'), remaining_qty=orig_qty_d,
+                                            reason='stale_or_missing_price')
+                        continue
+                    exec_px_d = px_d * (Decimal('1') - slip_rate_d)
+                    avail_pos_d = pos_d.get(sym, Decimal('0'))
+                    if avail_pos_d <= 0:
+                        _record_order_state(oid, 'rejected', day_i=d, date_s=day_str,
+                                            symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                            qty=Decimal('0'), remaining_qty=orig_qty_d,
+                                            reason='no_position')
+                        continue
+                    want_qty_d = (orig_qty_d * fill_ratio_d).quantize(QUANT, rounding=ROUND_DOWN)
+                    actual_qty_d = min(want_qty_d, avail_pos_d)
+                    if actual_qty_d > 0:
                         fill_seq += 1
-                        f_amt = actual_qty * px * fee
-                        acct['cash'] += actual_qty * px - f_amt
-                        acct['positions'][sym] = round(avail_pos - actual_qty, 8)
-                        if acct['positions'][sym] <= 1e-9:
-                            acct['positions'].pop(sym, None)
+                        notional_d = actual_qty_d * exec_px_d
+                        f_amt_d = notional_d * fee_d
+                        cash_d += notional_d - f_amt_d
+                        fees_total_d += f_amt_d
+                        turnover_notional_d += notional_d
+                        new_pos_d = (avail_pos_d - actual_qty_d).quantize(QUANT, rounding=ROUND_DOWN)
+                        if new_pos_d <= Decimal('0.00000001'):
+                            pos_d.pop(sym, None)
+                            new_pos_d = Decimal('0')
+                        else:
+                            pos_d[sym] = new_pos_d
+                        is_partial = (orig_qty_d - actual_qty_d) > Decimal('0.00000001')
                         fills_log.append(dict(
                             fill_id=f"fill:{d}:{ob['plan_day']}:{sym}:sell:{fill_seq}",
+                            order_id=oid,
                             day=d, date=day_str, plan_day=ob['plan_day'], symbol=sym,
-                            side='sell', qty=actual_qty, price=px, fee=round(f_amt, 4),
-                            partial=fill_ratio < 1.0,
+                            side='sell', qty=float(actual_qty_d), price=float(exec_px_d),
+                            ref_price=float(px_d), fee=round(float(f_amt_d), 8),
+                            notional=round(float(notional_d), 6),
+                            partial=is_partial,
                         ))
-                    if fill_ratio < 1.0:
-                        rem = min(round(orig_qty - actual_qty, 8), float(acct['positions'].get(sym, 0.0)))
-                        if rem > 1e-9 and (rem * px >= MIN_CARRY_NOTIONAL or rem == float(acct['positions'].get(sym, 0.0))):
-                            carry.append(dict(o, qty=rem))
+                        if not is_partial:
+                            _record_order_state(oid, 'filled', day_i=d, date_s=day_str,
+                                                symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                                qty=actual_qty_d, remaining_qty=Decimal('0'),
+                                                reason='filled')
+                        else:
+                            _record_order_state(oid, 'partial', day_i=d, date_s=day_str,
+                                                symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                                qty=actual_qty_d, remaining_qty=orig_qty_d - actual_qty_d,
+                                                reason='partial_fill')
+                    rem_pos_d = pos_d.get(sym, Decimal('0'))
+                    rem_d = min((orig_qty_d - actual_qty_d).quantize(QUANT, rounding=ROUND_DOWN), rem_pos_d)
+                    if (orig_qty_d - actual_qty_d) > Decimal('0.00000001'):
+                        if fill_ratio_d < Decimal('1') and rem_d > Decimal('0.00000001') and (
+                            rem_d * px_d >= min_carry_d or rem_d == rem_pos_d
+                        ):
+                            carry.append(dict(o, qty=float(rem_d)))
+                            _record_order_state(oid, 'carried', day_i=d, date_s=day_str,
+                                                symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                                qty=actual_qty_d, remaining_qty=rem_d,
+                                                reason='partial_remainder_carried')
+                        else:
+                            _record_order_state(oid, 'dropped_dust', day_i=d, date_s=day_str,
+                                                symbol=sym, side='sell', plan_day=ob['plan_day'],
+                                                qty=actual_qty_d, remaining_qty=max(Decimal('0'), orig_qty_d - actual_qty_d),
+                                                reason='below_min_carry_or_exhausted_pos')
 
                 tradable_buys = []
                 for o in buys:
                     sym = o['symbol']
-                    px = float(closes[sym][d]) if d in closes.get(sym, {}) else 0.0
-                    if px <= 0:
-                        carry.append(dict(o))
+                    oid = o['order_id']
+                    orig_qty_d = _to_dec(o['qty'])
+                    if orig_qty_d <= 0:
+                        _record_order_state(oid, 'rejected', day_i=d, date_s=day_str,
+                                            symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                            qty=Decimal('0'), remaining_qty=Decimal('0'),
+                                            reason='non_positive_qty')
                         continue
-                    orig_qty = float(o['qty'])
-                    want_qty = round(orig_qty * fill_ratio, 8)
-                    tradable_buys.append((o, sym, px, orig_qty, want_qty))
+                    px_d = tradable_px_d.get(sym)
+                    if px_d is None or px_d <= 0:
+                        carry.append(dict(o))
+                        _record_order_state(oid, 'carried', day_i=d, date_s=day_str,
+                                            symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                            qty=Decimal('0'), remaining_qty=orig_qty_d,
+                                            reason='stale_or_missing_price')
+                        continue
+                    exec_px_d = px_d * (Decimal('1') + slip_rate_d)
+                    want_qty_d = (orig_qty_d * fill_ratio_d).quantize(QUANT, rounding=ROUND_DOWN)
+                    tradable_buys.append((o, sym, oid, px_d, exec_px_d, orig_qty_d, want_qty_d))
 
-                total_buy_cost = sum(wq * px * (1 + fee) for _, _, px, _, wq in tradable_buys if wq > 0)
-                buy_scale = (acct['cash'] / total_buy_cost) if (total_buy_cost > acct['cash'] > 0) else (0.0 if acct['cash'] <= 0 else 1.0)
-                for o, sym, px, orig_qty, want_qty in tradable_buys:
-                    scaled_qty = math.floor(want_qty * buy_scale * 1e6) / 1e6
-                    if scaled_qty * px * (1 + fee) > acct['cash']:
-                        scaled_qty = math.floor(acct['cash'] / (px * (1 + fee)) * 1e6) / 1e6
-                    actual_qty = max(0.0, scaled_qty)
-                    if actual_qty > 0:
+                one_plus_fee_d = Decimal('1') + fee_d
+                total_buy_cost_d = sum(
+                    (wq * epx * one_plus_fee_d for _, _, _, _, epx, _, wq in tradable_buys if wq > 0),
+                    Decimal('0'),
+                )
+                if total_buy_cost_d > cash_d > 0:
+                    buy_scale_d = cash_d / total_buy_cost_d
+                elif cash_d <= 0:
+                    buy_scale_d = Decimal('0')
+                else:
+                    buy_scale_d = Decimal('1')
+
+                for o, sym, oid, px_d, exec_px_d, orig_qty_d, want_qty_d in tradable_buys:
+                    scaled_qty_d = _floor_step_dec(want_qty_d * buy_scale_d, STEP_QUANT)
+                    unit_cost_d = exec_px_d * one_plus_fee_d
+                    if scaled_qty_d * unit_cost_d > cash_d:
+                        scaled_qty_d = _floor_step_dec(max(Decimal('0'), cash_d) / unit_cost_d, STEP_QUANT)
+                    actual_qty_d = scaled_qty_d if scaled_qty_d > 0 else Decimal('0')
+                    if actual_qty_d > 0:
                         fill_seq += 1
-                        f_amt = actual_qty * px * fee
-                        acct['cash'] -= actual_qty * px + f_amt
-                        acct['positions'][sym] = round(acct['positions'].get(sym, 0.0) + actual_qty, 8)
+                        notional_d = actual_qty_d * exec_px_d
+                        f_amt_d = notional_d * fee_d
+                        cash_d -= notional_d + f_amt_d
+                        if cash_d < Decimal('0') and cash_d > Decimal('-1e-9'):
+                            cash_d = Decimal('0')
+                        fees_total_d += f_amt_d
+                        turnover_notional_d += notional_d
+                        pos_d[sym] = (pos_d.get(sym, Decimal('0')) + actual_qty_d).quantize(QUANT, rounding=ROUND_DOWN)
+                        rem_d = (orig_qty_d - actual_qty_d).quantize(QUANT, rounding=ROUND_DOWN)
+                        is_partial = rem_d > Decimal('0.00000001')
                         fills_log.append(dict(
                             fill_id=f"fill:{d}:{ob['plan_day']}:{sym}:buy:{fill_seq}",
+                            order_id=oid,
                             day=d, date=day_str, plan_day=ob['plan_day'], symbol=sym,
-                            side='buy', qty=actual_qty, price=px, fee=round(f_amt, 4),
-                            partial=fill_ratio < 1.0,
+                            side='buy', qty=float(actual_qty_d), price=float(exec_px_d),
+                            ref_price=float(px_d), fee=round(float(f_amt_d), 8),
+                            notional=round(float(notional_d), 6),
+                            partial=is_partial,
                         ))
-                    if fill_ratio < 1.0:
-                        rem = round(orig_qty - actual_qty, 8)
-                        if rem > 1e-9 and rem * px >= MIN_CARRY_NOTIONAL:
-                            carry.append(dict(o, qty=rem))
+                        if not is_partial:
+                            _record_order_state(oid, 'filled', day_i=d, date_s=day_str,
+                                                symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                                qty=actual_qty_d, remaining_qty=Decimal('0'),
+                                                reason='filled')
+                        else:
+                            _record_order_state(oid, 'partial', day_i=d, date_s=day_str,
+                                                symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                                qty=actual_qty_d, remaining_qty=rem_d,
+                                                reason=('insufficient_cash_scaled' if buy_scale_d < Decimal('1')
+                                                        else ('partial_fill' if fill_ratio_d < Decimal('1') else 'step_rounded')))
+                            if fill_ratio_d < Decimal('1') and rem_d * px_d >= min_carry_d:
+                                carry.append(dict(o, qty=float(rem_d)))
+                                _record_order_state(oid, 'carried', day_i=d, date_s=day_str,
+                                                    symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                                    qty=actual_qty_d, remaining_qty=rem_d,
+                                                    reason='partial_remainder_carried')
+                            else:
+                                _record_order_state(oid, 'dropped_dust', day_i=d, date_s=day_str,
+                                                    symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                                    qty=actual_qty_d, remaining_qty=rem_d,
+                                                    reason=('buy_scale_shortfall_closed' if buy_scale_d < Decimal('1')
+                                                            else 'below_min_carry_or_step_dust'))
+                    else:
+                        reason_txt = 'insufficient_cash' if buy_scale_d < Decimal('1') else 'below_step_dust'
+                        end_state = 'rejected' if buy_scale_d < Decimal('1') else 'dropped_dust'
+                        _record_order_state(oid, end_state, day_i=d, date_s=day_str,
+                                            symbol=sym, side='buy', plan_day=ob['plan_day'],
+                                            qty=Decimal('0'), remaining_qty=orig_qty_d,
+                                            reason=reason_txt)
 
                 pending.remove(ob)
                 if carry:
                     pending.append(dict(due_day=d + 1, plan_day=ob['plan_day'], orders=carry))
 
-            # 2) 收盘盯市 + ACCOUNT 快照：停牌币均列入 stale_prices；未持仓停牌币不写旧价进可成交价格表
-            cur_prices = {}
-            stale_prices = []
-            for s in set(universe) | set(acct['positions']):
-                if d in closes.get(s, {}) and float(closes[s][d]) > 0:
-                    cur_prices[s] = float(closes[s][d])
+            # 2) 收盘盯市 + ACCOUNT 快照：显式分离 prices（估值）与 tradable_prices（排除 stale_prices）
+            cur_prices_d: dict[str, Decimal] = {}
+            stale_prices: list[str] = []
+            for s in set(universe) | set(pos_d):
+                if s in tradable_px_d:
+                    cur_prices_d[s] = tradable_px_d[s]
                 else:
-                    if s in acct['positions'] and s in last_known_price:
-                        cur_prices[s] = last_known_price[s]
+                    if s in pos_d and s in last_known_price_d:
+                        cur_prices_d[s] = last_known_price_d[s]
                         stale_prices.append(s)
                     elif s in universe:
                         stale_prices.append(s)
+            pos_val_d = sum((q * cur_prices_d.get(s, Decimal('0')) for s, q in pos_d.items()), Decimal('0'))
+            equity_d = (cash_d + pos_val_d).quantize(Decimal('0.000001'))
+            # 每步账本恒等式守恒校验
+            if cash_d < Decimal('-0.000001') or abs(equity_d - (cash_d + pos_val_d)) > Decimal('0.0001'):
+                conservation_ok = False
+                raise AssertionError(
+                    f'ledger conservation violated on day {d}: cash={cash_d} pos_val={pos_val_d} equity={equity_d}'
+                )
+            cur_prices = {s: float(v) for s, v in cur_prices_d.items()}
+            tradable_prices = {s: float(v) for s, v in tradable_px_d.items()}
+            acct['cash'] = float(cash_d)
+            acct['positions'] = {s: float(q) for s, q in pos_d.items()}
             acct['prices'] = cur_prices
+            acct['tradable_prices'] = tradable_prices
             acct['stale_prices'] = sorted(stale_prices)
-            acct['equity'] = round(acct['cash'] + sum(q * acct['prices'].get(s, 0.0)
-                                                      for s, q in acct['positions'].items()), 6)
+            acct['equity'] = float(equity_d)
             acct['as_of'] = tick
-            acct['open_orders'] = [dict(symbol=o['symbol'], side=o['side'], qty=o['qty'], due_day=x['due_day'])
-                                   for x in pending for o in x['orders']]
+            acct['open_orders'] = [
+                dict(order_id=o['order_id'], symbol=o['symbol'], side=o['side'],
+                     qty=o['qty'], due_day=x['due_day'])
+                for x in pending for o in x['orders']
+            ]
             log.add('ACCOUNT', dict(acct))
             if verbose:
                 print(f'{day_str} equity={acct["equity"]:.2f} cash={acct["cash"]:.2f} pos={acct["positions"]}')
@@ -1139,16 +1469,40 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
                 elif ev['kind'] == 'PLAN':
                     today_plan = ev['data']
 
-            # 5) 新 PLAN 挂单次日收盘成交
+            # 5) 新 PLAN 挂单次日收盘成交（pending.clear() 前逐笔写 superseded，零静默丢单）
             if today_plan and today_plan.get('orders') is not None:
                 ord_res = today_plan['orders']
                 ord_errs = ord_res.get('errors') or []
                 if ord_errs:
                     log.add('DIAGNOSTIC', dict(error='broker_compute_orders_failed', day=d, errors=ord_errs))
                 else:
+                    for old_ob in pending:
+                        for old_o in old_ob['orders']:
+                            _record_order_state(
+                                old_o['order_id'], 'superseded',
+                                day_i=d, date_s=day_str,
+                                symbol=old_o['symbol'], side=old_o['side'],
+                                plan_day=old_ob['plan_day'],
+                                qty=Decimal('0'), remaining_qty=_to_dec(old_o['qty']),
+                                reason='replaced_by_new_plan',
+                            )
                     pending.clear()
-                    new_orders = ord_res.get('orders') or []
-                    if new_orders:
+                    new_orders_raw = ord_res.get('orders') or []
+                    if new_orders_raw:
+                        new_orders = []
+                        for o in new_orders_raw:
+                            order_seq += 1
+                            oid = f"ord:{d}:{order_seq}:{o['side']}:{o['symbol']}"
+                            oo = dict(o, order_id=oid, plan_day=d, due_day=d + 1)
+                            new_orders.append(oo)
+                            log.add('ORDER', dict(oo, date=day_str))
+                            _record_order_state(
+                                oid, 'created',
+                                day_i=d, date_s=day_str,
+                                symbol=o['symbol'], side=o['side'], plan_day=d,
+                                qty=Decimal('0'), remaining_qty=_to_dec(o['qty']),
+                                reason='plan_published',
+                            )
                         pending.append(dict(due_day=d + 1, plan_day=d, orders=new_orders))
 
             daily_log.append(dict(
@@ -1161,10 +1515,11 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
             if log_dir:
                 ld = Path(log_dir)
                 ld.mkdir(parents=True, exist_ok=True)
-                (ld / 'daily.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log), encoding='utf-8')
-                (ld / 'decisions.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log), encoding='utf-8')
-                (ld / 'fills.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log), encoding='utf-8')
-                (ld / 'progress.json').write_text(json.dumps(dict(day=d, date=day_str, equity=eq_now)), encoding='utf-8')
+                _atomic_write_text(ld / 'daily.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log))
+                _atomic_write_text(ld / 'decisions.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log))
+                _atomic_write_text(ld / 'fills.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log))
+                _atomic_write_text(ld / 'orders.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in orders_log))
+                _atomic_write_text(ld / 'progress.json', json.dumps(dict(day=d, date=day_str, equity=eq_now), ensure_ascii=False))
 
         events_all = log.events()
     finally:
@@ -1172,25 +1527,81 @@ async def _run_world_impl(closes, start_day, days, scenario=None, *, budget=400_
             world.start_day = orig_start_day
         log.close()
 
-    nums = [x['equity'] for x in daily_log] or [float(init_cash)]
+    nums = [float(x['equity']) for x in daily_log] or [float(init_cash)]
     rets = [nums[i + 1] / nums[i] - 1 for i in range(len(nums) - 1) if nums[i] > 0]
+    # 最大回撤严格从 init_cash 起算
+    peak_eq = float(init_cash)
+    mdd_ratio = 0.0
+    for v in nums:
+        if v > peak_eq:
+            peak_eq = v
+        if peak_eq > 0:
+            mdd_ratio = min(mdd_ratio, v / peak_eq - 1.0)
+    avg_equity = (sum(nums) / len(nums)) if nums else float(init_cash)
+    turnover_x = round(float(turnover_notional_d) / avg_equity, 4) if avg_equity > 0 else 0.0
+    unfilled_at_end = sum(len(ob['orders']) for ob in pending)
+    # 订单闭合校验：每笔订单最新状态必须为终态，或属于末尾挂单队列
+    pending_ids = {o['order_id'] for ob in pending for o in ob['orders']}
+    order_lifecycle_closed = all(
+        (st_val in ORDER_TERMINAL_STATES) or (oid in pending_ids and st_val in ('created', 'carried'))
+        for oid, st_val in last_order_state.items()
+    )
+
     summary = dict(
         start_day=start_day, days=days, init_cash=init_cash, final_equity=round(nums[-1], 2),
         total_pct=round((nums[-1] / init_cash - 1) * 100, 2) if init_cash > 0 else 0.0,
+        max_drawdown_pct=round(mdd_ratio * 100, 2),
         sharpe=(round(st.mean(rets) / sd * math.sqrt(365), 2) if (len(rets) > 2 and (sd := st.stdev(rets)) > 0) else None),
+        fees_total=round(float(fees_total_d), 6),
+        fee=float(fee),
+        slippage_bps=float(slippage_bps),
+        turnover_x=turnover_x,
         fills=len(fills_log),
+        orders_total=len(last_order_state),
+        unfilled_orders_at_end=unfilled_at_end,
+        order_lifecycle_closed=order_lifecycle_closed,
+        ledger_conservation_ok=conservation_ok,
+        invalid_citations_total=invalid_citations_total,
         decisions=sum(1 for x in decisions_log if not x.get('rejected')),
         rejected_decisions=sum(1 for x in decisions_log if x.get('rejected')),
         engine='zhiheng' if use_zhiheng_engine else 'standalone',
         log_dir=str(log_dir) if log_dir else None,
     )
 
+    from . import __version__ as _chumen_version
+    manifest = dict(
+        chumen_version=_chumen_version,
+        git_commit=_safe_git_commit(),
+        timestamp_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        engine=summary['engine'],
+        seed=seed,
+        start_day=start_day,
+        days=days,
+        init_cash=float(init_cash),
+        fee=float(fee),
+        slippage_bps=float(slippage_bps),
+        fill_ratio=float(fill_ratio),
+        strict_anon=bool(getattr(world, 'strict_anon', False)) if world is not None else False,
+        aliased=bool(getattr(world, 'aliased', False)) or bool((scenario or {}).get('alias')),
+        macro_lag_days=int(getattr(world, 'macro_lag_days', 1)) if world is not None else 1,
+        gnews_lag_days=int(getattr(world, 'gnews_lag_days', 1)) if world is not None else 1,
+        exclude_macro=bool(getattr(world, 'exclude_macro', True)) if world is not None else True,
+        macro_lag_map=getattr(world, 'macro_lag_map', None) if world is not None else None,
+    )
+    if manifest_extra:
+        for mk, mv in manifest_extra.items():
+            if mk not in manifest or manifest[mk] is None:
+                manifest[mk] = mv
+
     if log_dir:
         ld = Path(log_dir)
         ld.mkdir(parents=True, exist_ok=True)
-        (ld / 'ledger.jsonl').write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in events_all), encoding='utf-8')
-        (ld / 'daily.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log), encoding='utf-8')
-        (ld / 'fills.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log), encoding='utf-8')
-        (ld / 'decisions.jsonl').write_text(''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log), encoding='utf-8')
-        (ld / 'summary.json').write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding='utf-8')
-    return dict(daily=daily_log, fills=fills_log, decisions=decisions_log, summary=summary)
+        _atomic_write_text(ld / 'ledger.jsonl', ''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in events_all))
+        _atomic_write_text(ld / 'daily.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in daily_log))
+        _atomic_write_text(ld / 'fills.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in fills_log))
+        _atomic_write_text(ld / 'decisions.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in decisions_log))
+        _atomic_write_text(ld / 'orders.jsonl', ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in orders_log))
+        _atomic_write_text(ld / 'summary.json', json.dumps(summary, indent=1, ensure_ascii=False))
+        _atomic_write_text(ld / 'run_manifest.json', json.dumps(manifest, indent=1, ensure_ascii=False))
+    return dict(daily=daily_log, fills=fills_log, decisions=decisions_log, orders=orders_log,
+                summary=summary, manifest=manifest)

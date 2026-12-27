@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import copy
 import hashlib
@@ -83,6 +84,17 @@ def merge_intervals(iv):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--compat-lag-0', action='store_true', help='显式回退旧兼容口径（lag=0, exclude_macro=False）')
+    ap.add_argument('--include-macro', action='store_true', help='显式启用 6 项 FRED 宏观序列（默认排除防前视）')
+    ap.add_argument('--macro-lag-days', type=int, default=1)
+    ap.add_argument('--gnews-lag-days', type=int, default=1)
+    args = ap.parse_args()
+    if args.compat_lag_0:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = 0, 0, False
+    else:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = int(args.macro_lag_days), int(args.gnews_lag_days), not bool(args.include_macro)
+
     # ---------------- 0) 数据源 ----------------
     cfg = load_json(ROOT / 'configs' / 'binance-spot-7d.json')
     coins = list(cfg['universe'])           # 15 个真实币（含 2026-09-24 才上市的 HYPEUSDT）
@@ -272,7 +284,10 @@ def main():
     from chumen.simworld import build_world, load_closes, _universe_at
     from chumen.protocol import Fact
     closes_pub = load_closes(coins)
-    world, wmeta, wcloses, wuni = build_world(closes_pub, coins, copy.deepcopy(scen), seed=11)
+    world, wmeta, wcloses, wuni = build_world(
+        closes_pub, coins, copy.deepcopy(scen), seed=11,
+        macro_lag_days=eff_macro_lag, gnews_lag_days=eff_gnews_lag, exclude_macro=eff_exclude_macro,
+    )
 
     def facts_audit(s):
         e = s + WINDOW - 1

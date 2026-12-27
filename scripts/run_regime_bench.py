@@ -103,11 +103,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--days', type=int, default=60)
     ap.add_argument('--out', default='runs/regime_bench.json')
+    ap.add_argument('--macro-lag-days', type=int, default=1)
+    ap.add_argument('--gnews-lag-days', type=int, default=1)
+    ap.add_argument('--include-macro', action='store_true')
+    ap.add_argument('--compat-lag-0', action='store_true', help='显式回退旧兼容口径（lag=0, exclude_macro=False）')
+    ap.add_argument('--fee', type=float, default=0.001)
+    ap.add_argument('--slippage-bps', type=float, default=0.0)
     a = ap.parse_args()
+
+    if a.compat_lag_0:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = 0, 0, False
+    else:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = int(a.macro_lag_days), int(a.gnews_lag_days), not bool(a.include_macro)
 
     uni0 = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes_raw = load_closes(uni0)
-    world, _, closes, uni = build_world({s: dict(v) for s, v in closes_raw.items()}, list(uni0), scenario={})
+    world, _, closes, uni = build_world(
+        {s: dict(v) for s, v in closes_raw.items()}, list(uni0), scenario={},
+        macro_lag_days=eff_macro_lag, gnews_lag_days=eff_gnews_lag, exclude_macro=eff_exclude_macro,
+    )
 
     arms_factory = [
         ('ew_hold', make_ew_hold),
@@ -130,8 +144,11 @@ def main():
         results[rname] = dict(label=reg['label'], start_day=start, arms={})
         print(f"\n=== {rname}: {reg['label']} ===", flush=True)
         for aname, factory in arms_factory:
-            out = asyncio.run(run_world(closes, start, a.days, scenario={}, world=world,
-                                        planner=factory(), timeout=60, log_dir=None, worker=None))
+            out = asyncio.run(run_world(
+                closes, start, a.days, scenario={}, world=world,
+                planner=factory(), timeout=60, log_dir=None, worker=None,
+                fee=a.fee, slippage_bps=a.slippage_bps,
+            ))
             summ = out['summary']
             mdd = max_drawdown_pct(out['daily'])
             calmar = round(summ['total_pct'] / abs(mdd), 2) if mdd < -1e-6 else None

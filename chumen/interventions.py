@@ -175,49 +175,61 @@ def scale_qvol_by_paths(qvol, paths):
 
 
 def synthetic_news(paths_log, *, seed=42, start_day=0):
-    """为每条价格干预生成配套标题（按净方向与峰值偏离决定多空）。返回 gnews 同格式行。"""
-    rnd = random.Random(seed)
+    """为每条价格干预生成配套标题（逐日增量因果触发，绝不读取未来 levels）。
+
+    - 仅根据价格路径变动**实际发生当日**相对前一日倍数的增量决定多空方向与是否触发；
+    - 去除跨币种顺序敏感去重：同日同方向宏观新闻使用独立确定性种子生成并按内容排序。
+    """
     rows = []
-    seen_macro_days: set[tuple[int, str]] = set()
+    macro_events: dict[tuple[int, str], dict] = {}
     for p in paths_log:
         lv = p.get('levels') or []
         if not lv:
             continue
-        net = lv[-1] - lv[0]
-        peak_up = max(lv) - lv[0]
-        peak_dn = min(lv) - lv[0]
-        # 若首末接近持平但中途剧烈拉升/砸盘，则按最大偏离方向生成对应新闻
-        if abs(net) > 0.05:
-            sign = net
-        elif abs(peak_up) >= abs(peak_dn):
-            sign = peak_up
-        else:
-            sign = peak_dn
-        max_move = max(abs(net), abs(peak_up), abs(peak_dn))
-        key = p['symbol'].replace('USDT', '')
-        ts = p['from_day'] * 86400
-        if sign > 0.05:
-            tpls = rnd.sample(PUMP_TEMPLATES, k=min(2, len(PUMP_TEMPLATES)))
-        elif sign < -0.05:
-            tpls = rnd.sample(DUMP_TEMPLATES, k=min(2, len(DUMP_TEMPLATES)))
-        else:
-            tpls = [rnd.choice(PUMP_TEMPLATES if sign >= 0 else DUMP_TEMPLATES)]
-        for i, t in enumerate(tpls):
-            title = t.format(name=key)
-            rows.append(dict(date=_day_str(p['from_day'] + i // 2), ts=int((ts + i * 3600 * 6) * 1000),
-                             title=title, source='synthetic', query='synthetic',
-                             link='https://news.google.com/rss/articles/' + sha1(title.encode()).hexdigest()[:16]))
-        # 幅度大时配一条方向一致的宏观新闻，且同一天同方向去重不重复刷屏
-        if max_move >= 0.4:
-            direction = 'bull' if sign >= 0 else 'bear'
-            mkey = (int(p['from_day']), direction)
-            if mkey not in seen_macro_days:
-                seen_macro_days.add(mkey)
-                pool = MACRO_BULL_TEMPLATES if direction == 'bull' else MACRO_BEAR_TEMPLATES
-                title = rnd.choice(pool)
-                rows.append(dict(date=_day_str(p['from_day']), ts=int(ts * 1000), title=title,
-                                 source='synthetic', query='synthetic_macro',
-                                 link='https://news.google.com/rss/articles/' + sha1(title.encode()).hexdigest()[:16]))
+        sym = str(p['symbol'])
+        key = sym.replace('USDT', '')
+        from_day = int(p['from_day'])
+        for idx, cur_raw in enumerate(lv):
+            day = from_day + idx
+            prev_lvl = 1.0 if idx == 0 else float(lv[idx - 1])
+            cur_lvl = float(cur_raw)
+            if prev_lvl <= 0:
+                continue
+            rel = cur_lvl / prev_lvl - 1.0
+            if abs(rel) < 0.05:
+                continue
+            direction = 'bull' if rel > 0 else 'bear'
+            day_seed = sha1(f'{seed}:sym:{sym}:{day}:{direction}'.encode('utf-8')).hexdigest()
+            sym_rnd = random.Random(int(day_seed[:16], 16))
+            pool = PUMP_TEMPLATES if direction == 'bull' else DUMP_TEMPLATES
+            title = sym_rnd.choice(pool).format(name=key)
+            ts = day * 86400 * 1000
+            rows.append(dict(
+                date=_day_str(day),
+                ts=ts,
+                title=title,
+                source='synthetic',
+                query='synthetic',
+                link='https://news.google.com/rss/articles/' + sha1(title.encode('utf-8')).hexdigest()[:16],
+            ))
+            # 单日显著大幅跳变时配一条方向一致的宏观新闻（与币种列表顺序完全无关）
+            if abs(rel) >= 0.30:
+                mkey = (day, direction)
+                if mkey not in macro_events:
+                    m_seed = sha1(f'{seed}:macro:{day}:{direction}'.encode('utf-8')).hexdigest()
+                    m_rnd = random.Random(int(m_seed[:16], 16))
+                    m_pool = MACRO_BULL_TEMPLATES if direction == 'bull' else MACRO_BEAR_TEMPLATES
+                    m_title = m_rnd.choice(m_pool)
+                    macro_events[mkey] = dict(
+                        date=_day_str(day),
+                        ts=ts,
+                        title=m_title,
+                        source='synthetic',
+                        query='synthetic_macro',
+                        link='https://news.google.com/rss/articles/' + sha1(m_title.encode('utf-8')).hexdigest()[:16],
+                    )
+    rows.extend(macro_events.values())
+    rows.sort(key=lambda r: (r['date'], r['ts'], r['title']))
     return rows
 
 
@@ -401,8 +413,11 @@ def anonymize(closes, news_rows, universe, reddit_rows=(), *, seed=7, strict_ano
     return new_closes, new_rows, new_reddit, [m[x] for x in universe if x in m], m
 
 
-def normalize_strict_series(closes, qvol=None, *, seed=7):
-    """强隔离匿名归一化：按随机常数缩放每币绝对价格与成交额，保持全部收益率与相对放量比完全不变。"""
+def normalize_strict_series(closes, qvol=None, *, seed=7, start_day: int | None = None):
+    """强隔离匿名归一化（严格无未来前视）：仅使用 <= start_day 预热历史成交额中位数计算缩放。
+
+    当 start_day 未提供时，仅使用首个交易日（min(qs)）成交额作为基准，杜绝读取任何未来天数据。
+    """
     rnd = random.Random(seed + 991)
     new_closes = {}
     new_qvol = {} if qvol is not None else None
@@ -410,6 +425,8 @@ def normalize_strict_series(closes, qvol=None, *, seed=7):
         series = closes[sym]
         if not series:
             new_closes[sym] = {}
+            if new_qvol is not None and sym in qvol:
+                new_qvol[sym] = {}
             continue
         first_day = min(series)
         p0 = float(series[first_day])
@@ -418,7 +435,16 @@ def normalize_strict_series(closes, qvol=None, *, seed=7):
         new_closes[sym] = {d: str(max(1e-6, round(float(px) * scale, 6))) for d, px in series.items()}
         if new_qvol is not None and sym in qvol:
             qs = qvol[sym]
-            vals = [float(v) for v in qs.values() if float(v) > 0]
+            if start_day is not None:
+                cutoff = int(start_day)
+                vals = [float(v) for d, v in qs.items() if int(d) <= cutoff and float(v) > 0]
+            else:
+                q_first = min(qs) if qs else None
+                vals = [float(qs[q_first])] if (q_first is not None and float(qs[q_first]) > 0) else []
+            if not vals and qs:
+                q_first = min(qs)
+                if float(qs[q_first]) > 0:
+                    vals = [float(qs[q_first])]
             med_q = sorted(vals)[len(vals) // 2] if vals else 1.0
             target_q = rnd.uniform(15e6, 120e6)
             q_scale = target_q / med_q if med_q > 0 else 1.0

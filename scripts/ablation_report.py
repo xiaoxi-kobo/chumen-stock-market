@@ -112,22 +112,34 @@ def transform(mode, universe, ret7d, day, tg):
     raise ValueError(mode)
 
 
+def _tradable_prices(acct_row: dict) -> dict[str, float]:
+    """提取真实可成交价表，严格排除 stale_prices 防止停牌日按陈旧价伪成交。"""
+    if isinstance(acct_row.get('tradable_prices'), dict) and acct_row['tradable_prices']:
+        return {k: float(v) for k, v in acct_row['tradable_prices'].items() if v is not None and float(v) > 0}
+    stale = set(acct_row.get('stale_prices') or [])
+    return {
+        k: float(v) for k, v in (acct_row.get('prices') or {}).items()
+        if k not in stale and v is not None and float(v) > 0
+    }
+
+
 def replay(mode, universe, acct, ret7d, dec, init_cash=1000.0):
     days = sorted(acct)
     cash, pos, pending = init_cash, {}, []
     fees = 0.0; trades = 0; equity = init_cash; broker_errors = []
     for d in days:
         prices = {k: float(v) for k, v in (acct[d].get('prices') or {}).items()}
+        tradable = _tradable_prices(acct[d])
         for ob in [x for x in pending if x['due_day'] == d]:
             carry = []
             sells = [o for o in ob['orders'] if o['side'] == 'sell']
             buys = [o for o in ob['orders'] if o['side'] != 'sell']
             for o in sells:
                 s = o['symbol']
-                if s not in prices or prices[s] <= 0:
+                if s not in tradable or tradable[s] <= 0:
                     carry.append(dict(o))
                     continue
-                px = prices[s]
+                px = tradable[s]
                 q = min(o['qty'], pos.get(s, 0.0))
                 if q <= 0:
                     continue
@@ -141,13 +153,13 @@ def replay(mode, universe, acct, ret7d, dec, init_cash=1000.0):
             tradable_buys = []
             for o in buys:
                 s = o['symbol']
-                if s not in prices or prices[s] <= 0:
+                if s not in tradable or tradable[s] <= 0:
                     carry.append(dict(o))
                     continue
                 q = o['qty']
                 if q <= 0:
                     continue
-                tradable_buys.append((o, s, prices[s], q))
+                tradable_buys.append((o, s, tradable[s], q))
             total_buy_cost = sum(q * px * (1 + FEE) for _, _, px, q in tradable_buys)
             buy_scale = (cash / total_buy_cost) if (total_buy_cost > cash > 0) else (0.0 if cash <= 0 else 1.0)
             for o, s, px, q in tradable_buys:

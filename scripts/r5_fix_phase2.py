@@ -198,14 +198,17 @@ async def run_window(tag: str, *, limit_decisions: int = 0, max_attempts: int = 
             break
         date = fx._date_of(day)
         prices = {k: float(v) for k, v in (accounts[day].get('prices') or {}).items()}
+        tradable_prices = fx._tradable_prices_from_account(accounts[day])
 
-        # 1) 结算昨日到期挂单（当日收盘价，0.1% 单边费）
+        # 1) 结算昨日到期挂单（当日真实可成交收盘价，排除停牌陈旧价，0.1% 单边费；缺价顺延）
         for ob in [x for x in pending if x['due_day'] == day]:
+            carry = []
             for o in ob['orders']:
                 s = o['symbol']
-                if s not in prices:
+                if s not in tradable_prices:
+                    carry.append(dict(o))
                     continue
-                px = prices[s]
+                px = tradable_prices[s]
                 q = o['qty']
                 if q <= 0:
                     continue
@@ -231,6 +234,8 @@ async def run_window(tag: str, *, limit_decisions: int = 0, max_attempts: int = 
                                       fee=round(f, 4), plan_day=ob.get('plan_day'),
                                       order_id=o.get('order_id'), due_day=ob['due_day']))
             pending.remove(ob)
+            if carry:
+                pending.append(dict(due_day=day + 1, plan_day=ob.get('plan_day'), orders=carry))
 
         # 2) 收盘盯市 + D 账户快照
         equity = round(cash + sum(q * prices.get(s, 0.0) for s, q in pos.items()), 6)
@@ -350,7 +355,7 @@ async def run_window(tag: str, *, limit_decisions: int = 0, max_attempts: int = 
             # use record (new or recorded) for state/replay
             target = rec.get('target') if rec.get('valid') else None
             orders_created = []
-            if target:
+            if target is not None:
                 res = compute_orders(target, dict(cash=cash, positions=dict(pos), prices=prices, equity=equity),
                                      fee=FEE, step=QTY_STEP, min_notional=MIN_NOTIONAL)
                 if res['orders']:

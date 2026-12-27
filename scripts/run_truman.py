@@ -59,9 +59,21 @@ def main():
     ap.add_argument('--quant-proposal', action='store_true', help='向 AI 上下文注入纯量化参考提案与持仓论点台账')
     ap.add_argument('--max-names', type=int, default=None, help='可选：限制 AI 组合最大持仓标的数量')
     ap.add_argument('--sanitize-evidence', action='store_true', help='可选：自动清洗过期/非法 evidence ID 防止合法风控单被拒')
-    ap.add_argument('--macro-lag-days', type=int, default=0, help='宏观事实延后可见天数（默认 0=旧口径；防前视可显式传 1）')
-    ap.add_argument('--gnews-lag-days', type=int, default=0, help='Google News 事实延后可见天数（默认 0=旧口径；防前视可显式传 1）')
+    ap.add_argument('--macro-lag-days', type=int, default=1, help='宏观事实延后可见天数（默认 1=安全 PIT；旧口径请用 --compat-lag-0）')
+    ap.add_argument('--gnews-lag-days', type=int, default=1, help='Google News 事实延后可见天数（默认 1=安全 PIT；旧口径请用 --compat-lag-0）')
+    ap.add_argument('--include-macro', action='store_true', help='显式启用 6 项 FRED 宏观序列（默认排除防发布滞后前视；启用后按安全滞后映射取值）')
+    ap.add_argument('--compat-lag-0', action='store_true', help='显式回退旧兼容口径（gnews_lag_days=0, macro_lag_days=0, exclude_macro=False）')
+    ap.add_argument('--fee', type=float, default=0.001, help='单边手续费率（默认 0.001）')
+    ap.add_argument('--slippage-bps', type=float, default=0.0, help='单边滑点 bps（默认 0.0；压力测试可设 10/20）')
+    ap.add_argument('--seed', type=int, default=11, help='场景构造与匿名化随机种子（默认 11）')
     a = ap.parse_args()
+
+    if a.compat_lag_0:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = 0, 0, False
+    else:
+        eff_macro_lag = int(a.macro_lag_days)
+        eff_gnews_lag = int(a.gnews_lag_days)
+        eff_exclude_macro = not bool(a.include_macro)
 
     uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes = load_closes(uni)
@@ -69,9 +81,17 @@ def main():
     scen = json.loads(scen_path.read_text(encoding='utf-8')) if scen_path else {}
     start = int(datetime.strptime(a.start, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()) // 86400
     start_day = start + a.days_start   # 实际起跑日，--review-every 的复核节奏以它为基准
-    world, meta, closes, uni = build_world(closes, uni, scen, seed=11, strict_anon=a.strict_anon, start_day=start_day,
-                                              macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days)
-    meta = dict(meta, macro_lag_days=a.macro_lag_days, gnews_lag_days=a.gnews_lag_days)
+    world, meta, closes, uni = build_world(
+        closes, uni, scen, seed=a.seed, strict_anon=a.strict_anon, start_day=start_day,
+        macro_lag_days=eff_macro_lag, gnews_lag_days=eff_gnews_lag, exclude_macro=eff_exclude_macro,
+    )
+    meta = dict(
+        meta,
+        macro_lag_days=eff_macro_lag,
+        gnews_lag_days=eff_gnews_lag,
+        exclude_macro=eff_exclude_macro,
+        compat_lag_0=bool(a.compat_lag_0),
+    )
     try:
         from zhiheng.llm import make_agent, make_worker
         from zhiheng.providers import PLANNER_INSTRUCTIONS, load_prompt
@@ -122,14 +142,19 @@ def main():
             json.dumps(dict(prompt=a.prompt or 'default', weight_mode=a.weight_mode, weight_band=a.weight_band,
                             no_trade_zone=a.no_trade_zone, quant_proposal=a.quant_proposal,
                             max_names=a.max_names, sanitize_evidence=a.sanitize_evidence,
-                            strict_anon=a.strict_anon, macro_lag_days=a.macro_lag_days,
-                            gnews_lag_days=a.gnews_lag_days),
+                            strict_anon=a.strict_anon, macro_lag_days=eff_macro_lag,
+                            gnews_lag_days=eff_gnews_lag, exclude_macro=eff_exclude_macro,
+                            compat_lag_0=bool(a.compat_lag_0), fee=a.fee,
+                            slippage_bps=a.slippage_bps, seed=a.seed),
                        ensure_ascii=False, indent=1),
             encoding='utf-8',
         )
-    out = asyncio.run(run_world(closes, start_day, a.days, scenario=scen, world=world,
-                                planner=planner, timeout=420, log_dir=ld, budget=a.budget, worker=worker,
-                                init_cash=a.init_cash))
+    out = asyncio.run(run_world(
+        closes, start_day, a.days, scenario=scen, world=world,
+        planner=planner, timeout=420, log_dir=ld, budget=a.budget, worker=worker,
+        init_cash=a.init_cash, fee=a.fee, slippage_bps=a.slippage_bps, seed=a.seed,
+        manifest_extra=dict(model=a.model, out_tag=a.out_tag, compat_lag_0=bool(a.compat_lag_0)),
+    ))
     (ld / 'interventions.json').write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding='utf-8')
     try:  # two ablations: fixed picks -> weight ability; equal weights -> selection ability (ledger-only)
         ablation_report = _load_sibling_module('ablation_report')

@@ -26,7 +26,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
 from chumen.broker import compute_orders  # noqa: E402
+import r5_fix as _r5_fix  # noqa: E402
 
 FEE = 0.001
 MIN_WEIGHT = 1e-4
@@ -207,7 +210,8 @@ def replay(acct, targets, init_cash, observer=None):
     broker_errors = []
     for d in sorted(acct):
         prices = {k: float(v) for k, v in (acct[d].get('prices') or {}).items()}
-        acc.settle(d, prices)
+        tradable_prices = _r5_fix._tradable_prices_from_account(acct[d])
+        acc.settle(d, tradable_prices)
         equity = acc.equity(prices)
         if d in targets:
             snap = acc.snapshot(prices, equity=equity)
@@ -287,15 +291,8 @@ def validate_d(out, S, W, *, live_evidence: set[str] | None = None):
 
 
 def build_d_ctx(base_ctx, acc, prices, equity, hist, dec_recent):
-    """用 D 组自己的账户与记忆覆盖 A 组的，并剥离 A 组 worker_report 与 jobs 防持仓/思路泄题。"""
-    ctx = copy.deepcopy(base_ctx)
-    ctx['account'] = acc.snapshot(prices, as_of=base_ctx.get('as_of'), equity=equity)
-    ctx['previous'] = None
-    ctx['jobs'] = []
-    ctx['archived_jobs'] = 0
-    if isinstance(ctx.get('evidence'), list):
-        ctx['evidence'] = [f for f in ctx['evidence'] if f.get('metric') != 'worker_report']
-        ctx['evidence_count'] = len(ctx['evidence'])
+    """统一复用 r5_fix.neutralize_context 剥离 A 组私有字段，并注入 D 组自身账户与记忆。"""
+    nctx, _ = _r5_fix.neutralize_context(base_ctx)
     mem = base_ctx.get('memory') or {}
     weights = {s: round(float(q) * prices.get(s, 0.0) / equity, 4)
                for s, q in acc.pos.items() if float(q) > 0 and prices.get(s, 0.0) > 0 and equity > 0}
@@ -307,7 +304,8 @@ def build_d_ctx(base_ctx, acc, prices, equity, hist, dec_recent):
                      excess_vs_ew_pct=round(your - float(old_bench['ew_pct']), 2))
     # 不透出 btc_pct（匿名化后能反推出哪个代号是 BTC）
     peak = max(acc.peak, equity)
-    ctx['memory'] = dict(
+    nctx['account'] = acc.snapshot(prices, as_of=base_ctx.get('as_of'), equity=equity)
+    nctx['memory'] = dict(
         day=mem.get('day'), date=mem.get('date'), equity=round(equity, 2), bench=bench,
         positions=weights,
         cash_pct=round(100.0 * acc.cash / equity, 1) if equity else None,
@@ -317,7 +315,7 @@ def build_d_ctx(base_ctx, acc, prices, equity, hist, dec_recent):
         fills_recent=[dict(day=x['day'], symbol=x['symbol'], side=x['side'], qty=x['qty'], price=x['price'])
                       for x in acc.fills[-12:]],
         news_archive=mem.get('news_archive'), note=mem.get('note'))
-    return ctx
+    return nctx
 
 
 async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 1, limit: int = 0,
@@ -350,7 +348,8 @@ async def run_d(run_dir: Path, *, model: str, base_url: str, concurrency: int = 
         if limit and done >= limit:
             break
         prices = {k: float(v) for k, v in (ld['acct'][day].get('prices') or {}).items()}
-        acc.settle(day, prices)
+        tradable_prices = _r5_fix._tradable_prices_from_account(ld['acct'][day])
+        acc.settle(day, tradable_prices)
         equity = acc.equity(prices)
         acc.mark(day, prices, equity)
         tg = ld['targets'].get(day)

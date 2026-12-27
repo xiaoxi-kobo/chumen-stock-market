@@ -96,13 +96,28 @@ def main():
     ap.add_argument('--start', type=int, default=20376)
     ap.add_argument('--days', type=int, default=60)
     ap.add_argument('--ai-decisions', default=None, help='可选：AI 决策 decisions.jsonl，用于敞口匹配基线')
+    ap.add_argument('--macro-lag-days', type=int, default=1, help='宏观事实延后可见天数（默认 1=安全 PIT）')
+    ap.add_argument('--gnews-lag-days', type=int, default=1, help='Google News 事实延后可见天数（默认 1=安全 PIT）')
+    ap.add_argument('--include-macro', action='store_true', help='显式启用 6 项 FRED 宏观序列（默认排除防前视）')
+    ap.add_argument('--compat-lag-0', action='store_true', help='显式回退旧兼容口径（lag=0, exclude_macro=False）')
+    ap.add_argument('--fee', type=float, default=0.001)
+    ap.add_argument('--slippage-bps', type=float, default=0.0)
+    ap.add_argument('--seed', type=int, default=11)
     a = ap.parse_args()
+
+    if a.compat_lag_0:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = 0, 0, False
+    else:
+        eff_macro_lag, eff_gnews_lag, eff_exclude_macro = int(a.macro_lag_days), int(a.gnews_lag_days), not bool(a.include_macro)
 
     uni = list(json.loads((ROOT / 'configs/binance-spot-7d.json').read_text(encoding='utf-8'))['universe'])
     closes = load_closes(uni)
     scen_p = _resolve_path(a.scenario)
     scen = json.loads(scen_p.read_text(encoding='utf-8')) if scen_p else {}
-    world, meta, closes, uni = build_world(closes, uni, scen, seed=11)
+    world, meta, closes, uni = build_world(
+        closes, uni, scen, seed=a.seed, start_day=a.start,
+        macro_lag_days=eff_macro_lag, gnews_lag_days=eff_gnews_lag, exclude_macro=eff_exclude_macro,
+    )
 
     expo = {}
     if a.ai_decisions:
@@ -116,8 +131,11 @@ def main():
     if expo: arms.append(('top7_exposure_matched', make_planner(expo)))
     for name, planner in arms:
         ld = ROOT / 'runs' / f'rule_{name}_{a.start}_{a.days}'
-        out = asyncio.run(run_world(closes, a.start, a.days, scenario=scen, world=world,
-                                    planner=planner, timeout=60, log_dir=ld, worker=None))
+        out = asyncio.run(run_world(
+            closes, a.start, a.days, scenario=scen, world=world,
+            planner=planner, timeout=60, log_dir=ld, worker=None,
+            fee=a.fee, slippage_bps=a.slippage_bps, seed=a.seed,
+        ))
         results[name] = out['summary']
         print(name, json.dumps(out['summary'], ensure_ascii=False))
     (ROOT / 'runs' / 'rule_baselines.json').parent.mkdir(parents=True, exist_ok=True)

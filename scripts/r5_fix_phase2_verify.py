@@ -80,12 +80,15 @@ def verify_window(tag: str):
     for day in sorted(daily_by_day):
         date = fx._date_of(day)
         prices = {k: float(v) for k, v in (accounts[day].get('prices') or {}).items()}
+        tradable_prices = fx._tradable_prices_from_account(accounts[day])
         for ob in [x for x in pending if x['due_day'] == day]:
+            carry = []
             for o in ob['orders']:
                 s = o['symbol']
-                if s not in prices:
+                if s not in tradable_prices:
+                    carry.append(dict(o))
                     continue
-                px = prices[s]
+                px = tradable_prices[s]
                 q = o['qty']
                 if q <= 0:
                     continue
@@ -110,6 +113,8 @@ def verify_window(tag: str):
                                          fee=round(f, 4), plan_day=ob.get('plan_day'),
                                          order_id=o.get('order_id'), due_day=ob['due_day']))
             pending.remove(ob)
+            if carry:
+                pending.append(dict(due_day=day + 1, plan_day=ob.get('plan_day'), orders=carry))
         equity = round(cash + sum(q * prices.get(s, 0.0) for s, q in pos.items()), 6)
         acct = dict(cash=float(cash), positions=dict(pos), prices=prices, equity=equity,
                     open_orders=[dict(symbol=o['symbol'], side=o['side'], qty=o['qty'],
@@ -181,6 +186,8 @@ def verify_window(tag: str):
                 problems.append(f'{tag} day {day}: evidence_digest mismatch')
             if ctx.get('ranking') != fx.neutral_ranking(ev, ctx.get('mandate') or {}):
                 problems.append(f'{tag} day {day}: ranking != neutral ranking')
+            bench_ctx = (ctx.get('memory') or {}).get('bench') or {}
+            assert 'btc_pct' not in bench_ctx and 'btc_pct' not in raw, f'{tag} day {day}: btc_pct leaked into D payload'
             # 5) 与 A 的账户/记忆不同（隔离的直接证据）
             a_mem = base.get('memory') or {}
             a_acct = base.get('account') or {}

@@ -66,7 +66,9 @@ def make_zigzag_series(start_day, n_days, base_px, amp=0.10):
 
 class WorldDataAndFeatureTests(unittest.TestCase):
     def test_zero_macro_value_is_not_skipped(self):
-        w = WorldData({}, [], macro={'sp500': {'100': 0.0, '99': 5000.0}}, qvol={})
+        # 显式回退 exclude_macro=False, macro_lag_days=0 兼容口径验证 0 值不被误跳过
+        w = WorldData({}, [], macro={'sp500': {'100': 0.0, '99': 5000.0}}, qvol={},
+                      exclude_macro=False, macro_lag_days=0, gnews_lag_days=0)
         out = w.facts(100, 101 * 24)
         macro = [f for f in out if f['metric'] == 'macro_sp500']
         self.assertEqual([f['value'] for f in macro], ['0.0'])
@@ -320,7 +322,7 @@ class SimWorldTests(unittest.TestCase):
                     alias=True, synthetic_news=True,
                     price_paths=[dict(symbol='BTCUSDT', day=d0 + 2, levels=[0.65, 0.65])],
                 ),
-                strict_anon=True, start_day=d0, macro_lag_days=1, gnews_lag_days=1,
+                strict_anon=True, start_day=d0, macro_lag_days=1, gnews_lag_days=1, exclude_macro=False,
             )
         self.assertEqual(json.dumps(orig_closes, sort_keys=True), snap)
         f_day2 = world.facts(d0 + 2, (d0 + 3) * 24)

@@ -10,12 +10,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 
+from .benchmarks import BenchmarkConfig, format_benchmark_table, load_closes_from_dir, run_benchmarks
+from .judge import verify_run
 from .protocol import Decision, Observation, Target
-from .simworld import run_standalone
+from .simworld import get_data_dir, run_standalone
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -89,6 +92,50 @@ def cmd_audit(args: argparse.Namespace) -> None:
         sys.argv = old_argv
 
 
+def _parse_start_day(raw: str) -> int:
+    s = str(raw).strip()
+    if s.isdigit():
+        return int(s)
+    dt = datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+    return int(dt.timestamp()) // 86400
+
+
+def cmd_benchmarks(args: argparse.Namespace) -> None:
+    uni = [u.strip() for u in args.universe.split(',') if u.strip()] if args.universe else None
+    data_dir = args.data_dir if args.data_dir is not None else get_data_dir()
+    closes = load_closes_from_dir(data_dir, universe=uni)
+    start_day = _parse_start_day(args.start)
+    cfg = BenchmarkConfig(
+        init_cash=float(args.init_cash),
+        fee=float(args.fee),
+        slippage_bps=float(args.slippage_bps),
+        fee_mult=float(args.fee_mult),
+        rebalance_days=int(args.rebalance_days),
+        top_k=int(args.top_k),
+        target_ann_vol=float(args.target_vol),
+        vol_lookback=int(args.vol_lookback),
+    )
+    res = run_benchmarks(closes, start_day, int(args.days), universe=uni, config=cfg)
+    if args.json:
+        print(json.dumps(dict(config=res['config'], start_day=res['start_day'], days=res['days'],
+                              comparison=res['comparison']), ensure_ascii=False, indent=2))
+    else:
+        print(format_benchmark_table(res))
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(dict(config=res['config'], start_day=res['start_day'], days=res['days'],
+                                         comparison=res['comparison']), ensure_ascii=False, indent=2),
+                         encoding='utf-8')
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    res = verify_run(args.run_dir)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if res['status'] != 'passed':
+        raise SystemExit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='chumen', description='楚门的股市 · 独立 AI 模拟市场回测与评测 CLI')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -106,6 +153,27 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser('audit', help='执行逐笔决策审计（透传参数给 scripts/decision_audit.py）')
     a.add_argument('script_args', nargs=argparse.REMAINDER)
     a.set_defaults(func=cmd_audit)
+
+    bm = sub.add_parser('benchmarks', help='运行独立纯规则基准库（B01/B03/B04/B03+B04/风险匹配）')
+    bm.add_argument('--data-dir', default=None, help='数据目录路径（含 eval/klines-*.json；默认读取 CHUMEN_DATA / get_data_dir()）')
+    bm.add_argument('--start', required=True, help='起跑日（YYYY-MM-DD 或 Unix day 整数）')
+    bm.add_argument('--days', type=int, default=60, help='评测天数（默认 60）')
+    bm.add_argument('--universe', default=None, help='逗号分隔币种列表（默认加载 data-dir 下全部 klines）')
+    bm.add_argument('--init-cash', type=float, default=1000.0)
+    bm.add_argument('--fee', type=float, default=0.001)
+    bm.add_argument('--slippage-bps', type=float, default=0.0)
+    bm.add_argument('--fee-mult', type=float, default=1.0, help='成本压力倍数（如 2.0 为双倍成本）')
+    bm.add_argument('--rebalance-days', type=int, default=7)
+    bm.add_argument('--top-k', type=int, default=5)
+    bm.add_argument('--target-vol', type=float, default=0.25)
+    bm.add_argument('--vol-lookback', type=int, default=30)
+    bm.add_argument('--json', action='store_true', help='输出 JSON 格式对照结果')
+    bm.add_argument('--out', default=None, help='可选：输出 JSON 文件路径')
+    bm.set_defaults(func=cmd_benchmarks)
+
+    vf = sub.add_parser('verify', help='对运行目录执行八项先验资格一键自检')
+    vf.add_argument('run_dir', help='运行输出目录路径')
+    vf.set_defaults(func=cmd_verify)
     return p
 
 
